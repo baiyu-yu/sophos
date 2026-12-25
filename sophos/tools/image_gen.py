@@ -554,11 +554,13 @@ async def _validate_provider_for_image(pool: Any, alias: str, api_type: str) -> 
     if api_type not in _IMAGE_API_TYPES:
         return "type 必须是 openai / gemini"
     row = await pool.fetchrow(
-        "SELECT alias, base_urls FROM llm_providers WHERE alias = $1",
+        "SELECT alias, base_urls, enabled FROM llm_providers WHERE alias = $1",
         alias,
     )
     if not row:
         return f"provider '{alias}' 不存在"
+    if not row.get("enabled", True):
+        return f"provider '{alias}' 已禁用"
     if not resolve_base_url(row["base_urls"], api_type):
         return f"provider '{alias}' 未配置 {api_type} Base URL"
     return None
@@ -932,7 +934,7 @@ class ImageGenerationTool(Tool):
             }
 
         prov_row = await pool.fetchrow(
-            "SELECT base_urls, api_key FROM llm_providers WHERE alias = $1",
+            "SELECT base_urls, api_key, enabled FROM llm_providers WHERE alias = $1",
             provider_alias,
         )
         if not prov_row:
@@ -941,6 +943,8 @@ class ImageGenerationTool(Tool):
                 provider_alias,
             )
             return {"error": f"供应商 '{provider_alias}' 不存在"}
+        if not prov_row.get("enabled", True):
+            return {"error": f"供应商 '{provider_alias}' 已禁用"}
 
         base_url = resolve_base_url(prov_row["base_urls"], api_type)
         if not base_url:

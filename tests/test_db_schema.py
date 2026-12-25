@@ -14,6 +14,7 @@ from sophos.db import (
     _CREATE_MESSAGES_TABLE,
     _CREATE_ONEBOT_CONNECTIONS_TABLE,
     _CREATE_PLUGINS_TABLE,
+    _CREATE_SEARCH_PROVIDERS_TABLE,
     _CREATE_USER_IDENTITIES_TABLE,
     SCHEMA_VERSION,
 )
@@ -54,7 +55,7 @@ class DatabaseSchemaTests(unittest.TestCase):
         )
 
     def test_schema_has_platform_neutral_identity_and_conversation_keys(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 14)
+        self.assertEqual(SCHEMA_VERSION, 15)
         self.assertIn("platform, identity_namespace, external_user_id", _CREATE_USER_IDENTITIES_TABLE)
         self.assertIn("parent_conversation_id", _CREATE_CONVERSATIONS_TABLE)
         self.assertIn("'direct', 'group', 'channel', 'thread'", _CREATE_CONVERSATIONS_TABLE)
@@ -128,6 +129,11 @@ class DatabaseSchemaTests(unittest.TestCase):
     def test_provider_schema_declares_request_policy_without_runtime_migration(self) -> None:
         columns = _declared_columns(_CREATE_LLM_PROVIDERS_TABLE)
         self.assertIn("request_policy", columns)
+        self.assertIn("enabled", columns)
+
+    def test_search_provider_schema_has_enabled_switch(self) -> None:
+        columns = _declared_columns(_CREATE_SEARCH_PROVIDERS_TABLE)
+        self.assertIn("enabled", columns)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,7 @@ class Provider:
     kind: str
     keys: list[Key] = field(default_factory=list)
     cursor: int = 0
+    enabled: bool = True
 
     @property
     def label(self) -> str:
@@ -107,7 +108,7 @@ async def reload() -> None:
     pool = _require_pool()
     rows = await pool.fetch(
         """
-        SELECT p.id, p.alias, p.kind, k.id AS key_id, k.api_key
+        SELECT p.id, p.alias, p.kind, p.enabled, k.id AS key_id, k.api_key
         FROM search_providers p
         LEFT JOIN search_provider_keys k ON k.provider_id = p.id
         ORDER BY p.id, k.id
@@ -119,7 +120,11 @@ async def reload() -> None:
     for row in rows:
         provider = providers.get(row["alias"])
         if provider is None:
-            provider = Provider(row["id"], row["alias"], row["kind"], cursor=old_cursors.get(row["alias"], 0))
+            provider = Provider(
+                row["id"], row["alias"], row["kind"],
+                cursor=old_cursors.get(row["alias"], 0),
+                enabled=bool(row.get("enabled", True)),
+            )
             providers[row["alias"]] = provider
         if row["key_id"] is not None:
             old = old_keys.get(row["key_id"])
@@ -144,8 +149,8 @@ def resolve(tool: str) -> Provider | None:
     alias = _selections.get(tool)
     if alias:
         provider = _providers.get(alias)
-        return provider if provider and provider.keys and supports(provider, tool) else None
-    return next((p for p in _providers.values() if p.keys and supports(p, tool)), None)
+        return provider if provider and provider.enabled and provider.keys and supports(provider, tool) else None
+    return next((p for p in _providers.values() if p.enabled and p.keys and supports(p, tool)), None)
 
 
 def selection(tool: str) -> str | None:
@@ -195,6 +200,7 @@ async def list_providers() -> list[dict[str, Any]]:
         result.append({
             "alias": provider.alias,
             "kind": provider.kind,
+            "enabled": provider.enabled,
             "keys": keys,
             "tools": [tool for tool in TOOL_CAPABILITY if resolve(tool) is provider],
         })
@@ -270,12 +276,28 @@ def reveal_key(alias: str, key_id: int) -> str:
     raise LookupError("Key 不存在")
 
 
+def _bound_tools(alias: str) -> list[str]:
+    return [tool for tool, selected in _selections.items() if selected == alias]
+
+
 async def remove(alias: str) -> None:
     _get(alias)
-    bound = [tool for tool, selected in _selections.items() if selected == alias]
+    bound = _bound_tools(alias)
     if bound:
         raise ValueError(f"无法删除服务商 '{alias}'，仍被以下工具选择: {', '.join(bound)}")
     await _require_pool().execute("DELETE FROM search_providers WHERE alias = $1", alias)
+    await reload()
+
+
+async def set_enabled(alias: str, enabled: bool) -> None:
+    _get(alias)
+    if not enabled:
+        bound = _bound_tools(alias)
+        if bound:
+            raise ValueError(f"无法禁用服务商 '{alias}'，仍被以下工具选择: {', '.join(bound)}")
+    await _require_pool().execute(
+        "UPDATE search_providers SET enabled = $2 WHERE alias = $1", alias, enabled,
+    )
     await reload()
 
 
@@ -285,6 +307,8 @@ def validate_selection(tool: str, alias: str | None) -> None:
     if alias is None:
         return
     provider = _get(alias)
+    if not provider.enabled:
+        raise ValueError(f"服务商 '{alias}' 已禁用，无法使用")
     if not supports(provider, tool):
         raise ValueError(f"{provider.label} 不支持 {tool}")
 

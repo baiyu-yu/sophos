@@ -77,6 +77,70 @@ class CollectorProviderTests(unittest.IsolatedAsyncioTestCase):
         upsert_sql = pool.execute.await_args.args[0]
         self.assertIn("VALUES ('collector'", upsert_sql)
 
+    async def test_enable_disable_provider_preserves_configuration(self) -> None:
+        pool = AsyncMock()
+        pool.fetchval.side_effect = [1, None]
+        pool.fetch.return_value = []
+        manager = ProviderManager(pool)
+
+        result = await manager.set_enabled("DeepSeekBeta", False)
+
+        self.assertEqual(result, "provider 'DeepSeekBeta' 已禁用")
+        self.assertTrue(any(
+            "UPDATE llm_providers SET enabled = $2" in call.args[0]
+            for call in pool.execute.await_args_list
+        ))
+
+    async def test_disable_provider_in_use_is_rejected(self) -> None:
+        pool = AsyncMock()
+        pool.fetchval.side_effect = [1, None]
+        pool.fetch.return_value = [{"key": "default"}]
+        manager = ProviderManager(pool)
+
+        result = await manager.set_enabled("DeepSeekBeta", False)
+
+        self.assertIn("无法禁用", result)
+        self.assertIn("default", result)
+        pool.execute.assert_not_awaited()
+
+    async def test_disabled_provider_cannot_be_used(self) -> None:
+        pool = AsyncMock()
+        pool.fetchrow.return_value = {
+            "id": 7,
+            "alias": "DeepSeekBeta",
+            "base_urls": {"openai": "https://api.deepseek.com/v1"},
+            "api_key": "test-key",
+            "stream": True,
+            "request_policy": {},
+            "enabled": False,
+        }
+        manager = ProviderManager(pool)
+
+        row, error = await manager._fetch_and_validate("DeepSeekBeta", "openai", "default")
+
+        self.assertIsNone(row)
+        self.assertIn("已禁用", error)
+
+    async def test_list_providers_includes_enabled_state(self) -> None:
+        pool = AsyncMock()
+        pool.fetch.side_effect = [
+            [{
+                "alias": "DeepSeekBeta",
+                "base_urls": {"openai": "https://api.deepseek.com/v1"},
+                "api_key": "test-key",
+                "models": ["deepseek-chat"],
+                "request_policy": {},
+                "enabled": False,
+            }],
+            [],
+        ]
+        pool.fetchrow.return_value = None
+        manager = ProviderManager(pool)
+
+        providers = await manager.list_providers()
+
+        self.assertEqual(providers[0]["enabled"], False)
+
     async def test_add_provider_persists_normalized_request_policy(self) -> None:
         pool = AsyncMock()
         manager = ProviderManager(pool)

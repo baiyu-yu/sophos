@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -401,6 +401,7 @@ CREATE TABLE IF NOT EXISTS llm_providers (
     models          JSONB           DEFAULT '[]'::jsonb,
     stream          BOOLEAN         DEFAULT true,
     request_policy  JSONB           NOT NULL DEFAULT '{}'::jsonb,
+    enabled         BOOLEAN         NOT NULL DEFAULT TRUE,
     created_at      TIMESTAMPTZ     DEFAULT now()
 );
 """
@@ -410,6 +411,7 @@ CREATE TABLE search_providers (
     id              SERIAL          PRIMARY KEY,
     alias           TEXT            UNIQUE NOT NULL,
     kind            TEXT            NOT NULL,
+    enabled         BOOLEAN         NOT NULL DEFAULT TRUE,
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
 );
 CREATE TABLE search_provider_keys (

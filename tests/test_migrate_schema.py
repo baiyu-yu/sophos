@@ -75,6 +75,8 @@ class SchemaMigrationStepTests(unittest.IsolatedAsyncioTestCase):
             "attachments ADD COLUMN IF NOT EXISTS filename",
             "attachments\n        ADD COLUMN IF NOT EXISTS file_id",
             "tool_usage\n        ADD COLUMN IF NOT EXISTS key_id",
+            "llm_providers ADD COLUMN IF NOT EXISTS enabled",
+            "search_providers ADD COLUMN IF NOT EXISTS enabled",
         ):
             self.assertTrue(any(expected in sql for sql in statements), expected)
 

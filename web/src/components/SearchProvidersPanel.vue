@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { NButton, NCard, NDrawer, NDrawerContent, NInput, NSelect, NTag, useMessage } from 'naive-ui'
-import { Eye, EyeOff, Plus, Search, Trash2 } from 'lucide-vue-next'
+import { Eye, EyeOff, Plus, Power, PowerOff, Search, Trash2 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref } from 'vue'
 import api from '@/api'
 import tavilyIcon from '@lobehub/icons-static-svg/icons/tavily.svg'
@@ -25,6 +25,7 @@ interface KeyItem {
 interface SearchProvider {
   alias: string
   kind: string
+  enabled: boolean
   keys: KeyItem[]
   tools: string[]
 }
@@ -44,6 +45,7 @@ const revealed = reactive<Record<number, string>>({})
 const keyDrafts = reactive<Record<string, string>>({})
 const addDrawerOpen = ref(false)
 const deleting = ref<SearchProvider | null>(null)
+const togglingProviders = ref(new Set<string>())
 const addForm = reactive({ kind: 'tavily', alias: '', keys: '' })
 
 const icons: Record<string, string> = {
@@ -142,6 +144,22 @@ async function removeKey(provider: SearchProvider, key: KeyItem) {
   }
 }
 
+async function toggleEnabled(provider: SearchProvider) {
+  if (togglingProviders.value.has(provider.alias)) return
+  togglingProviders.value.add(provider.alias)
+  try {
+    const { data } = await api.put(`/search-providers/${encodeURIComponent(provider.alias)}/enabled`, {
+      enabled: !provider.enabled,
+    })
+    message.success(data.message)
+    await load()
+  } catch (error: any) {
+    message.error(errorText(error, '切换搜索服务商状态失败'))
+  } finally {
+    togglingProviders.value.delete(provider.alias)
+  }
+}
+
 async function removeProvider() {
   if (!deleting.value) return
   try {
@@ -160,7 +178,13 @@ onMounted(load)
 
 <template>
   <div class="search-grid">
-    <NCard v-for="provider in providers" :key="provider.alias" class="search-card glass-panel-heavy" :bordered="false">
+    <NCard
+      v-for="provider in providers"
+      :key="provider.alias"
+      class="search-card glass-panel-heavy"
+      :class="{ 'search-card--disabled': !provider.enabled }"
+      :bordered="false"
+    >
       <div class="search-card__top">
         <div class="search-title">
           <div class="search-badge">
@@ -170,6 +194,9 @@ onMounted(load)
           <div>
             <div class="search-name-row">
               <h2>{{ provider.alias }}</h2>
+              <NTag v-if="!provider.enabled" size="small" round :bordered="false" type="warning">
+                已禁用
+              </NTag>
               <NTag v-for="tool in provider.tools" :key="tool" size="small" round :bordered="false" type="success">
                 {{ toolLabels[tool] ?? tool }}
               </NTag>
@@ -180,9 +207,23 @@ onMounted(load)
             </p>
           </div>
         </div>
-        <NButton quaternary circle @click="deleting = provider">
-          <template #icon><Trash2 :size="18" /></template>
-        </NButton>
+        <div class="search-actions">
+          <NButton
+            size="small"
+            secondary
+            :loading="togglingProviders.has(provider.alias)"
+            :title="provider.enabled ? '禁用（保留配置）' : '启用'"
+            @click="toggleEnabled(provider)"
+          >
+            <template #icon>
+              <component :is="provider.enabled ? PowerOff : Power" :size="15" />
+            </template>
+            {{ provider.enabled ? '禁用' : '启用' }}
+          </NButton>
+          <NButton quaternary circle @click="deleting = provider">
+            <template #icon><Trash2 :size="18" /></template>
+          </NButton>
+        </div>
       </div>
 
       <div class="key-list">
@@ -263,6 +304,17 @@ onMounted(load)
 
 .search-card {
   padding: 18px;
+}
+
+.search-card--disabled {
+  opacity: 0.72;
+}
+
+.search-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .search-card :deep(.n-card__content) {

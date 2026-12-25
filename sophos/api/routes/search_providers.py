@@ -34,6 +34,21 @@ async def create_search_provider(request: web.Request) -> web.Response:
     return web.json_response({"message": "搜索服务商已添加"})
 
 
+@routes.put("/api/search-providers/{alias}/enabled")
+async def set_search_provider_enabled(request: web.Request) -> web.Response:
+    payload = await request.json()
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise web.HTTPBadRequest(reason="enabled 必须是布尔值")
+    try:
+        await search_providers.set_enabled(request.match_info["alias"], enabled)
+    except LookupError as exc:
+        raise web.HTTPNotFound(reason=str(exc)) from exc
+    except ValueError as exc:
+        raise web.HTTPBadRequest(reason=str(exc)) from exc
+    return web.json_response({"message": "搜索服务商已启用" if enabled else "搜索服务商已禁用"})
+
+
 @routes.delete("/api/search-providers/{alias}")
 async def delete_search_provider(request: web.Request) -> web.Response:
     try:

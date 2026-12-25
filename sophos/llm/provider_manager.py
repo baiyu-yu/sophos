@@ -568,8 +568,8 @@ class ProviderManager:
         await self._reload_active_chat_slots(alias)
         return f"已更新 provider '{alias}'"
 
-    async def remove_provider(self, alias: str) -> str:
-        """删除 provider。如果是当前活跃的则拒绝。"""
+    async def _provider_bound_slots(self, alias: str) -> list[str]:
+        """Return active model slots and image bindings using this provider."""
         active_rows = await self._pool.fetch(
             """
             SELECT a.key
@@ -598,6 +598,11 @@ class ProviderManager:
         )
         if image_bound:
             slots.append("image")
+        return slots
+
+    async def remove_provider(self, alias: str) -> str:
+        """删除 provider。如果是当前活跃的则拒绝。"""
+        slots = await self._provider_bound_slots(alias)
         if slots:
             return f"无法删除 provider '{alias}'，仍被以下 slot 使用: {', '.join(slots)}"
         result = await self._pool.execute(
@@ -607,6 +612,27 @@ class ProviderManager:
         if result == "DELETE 0":
             return f"provider '{alias}' 不存在"
         return f"已删除 provider '{alias}'"
+
+    async def set_enabled(self, alias: str, enabled: bool) -> str:
+        """Enable or disable a provider without deleting its configuration."""
+        exists = await self._pool.fetchval(
+            "SELECT 1 FROM llm_providers WHERE alias = $1",
+            alias,
+        )
+        if not exists:
+            return f"provider '{alias}' 不存在"
+        if not enabled:
+            slots = await self._provider_bound_slots(alias)
+            if slots:
+                return f"无法禁用 provider '{alias}'，仍被以下 slot 使用: {', '.join(slots)}"
+        await self._pool.execute(
+            "UPDATE llm_providers SET enabled = $2 WHERE alias = $1",
+            alias,
+            enabled,
+        )
+        if enabled:
+            await self._reload_active_chat_slots(alias)
+        return f"provider '{alias}' 已{'启用' if enabled else '禁用'}"
 
     @staticmethod
     def _mask_api_key(api_key: str) -> str:
@@ -618,7 +644,7 @@ class ProviderManager:
         """列出所有 provider（含 active slots、masked key）。"""
         rows = await self._pool.fetch(
             """
-            SELECT p.alias, p.base_urls, p.api_key, p.models, p.request_policy
+            SELECT p.alias, p.base_urls, p.api_key, p.models, p.request_policy, p.enabled
             FROM llm_providers p
             ORDER BY p.created_at
             """,
@@ -698,6 +724,7 @@ class ProviderManager:
                     "model_count": len(models_raw) if models_raw else 0,
                     "active_slots": active_by_alias.get(r["alias"], []),
                     "request_policy": request_policy or {},
+                    "enabled": bool(r.get("enabled", True)),
                 }
             )
         return result
@@ -951,13 +978,15 @@ class ProviderManager:
         """拉取 provider 行并校验 base_url，返回 (row, None) 或 (None, err)。"""
         row = await self._pool.fetchrow(
             """
-            SELECT id, alias, base_urls, api_key, stream, request_policy
+            SELECT id, alias, base_urls, api_key, stream, request_policy, enabled
             FROM llm_providers WHERE alias = $1
             """,
             alias,
         )
         if not row:
             return None, f"provider '{alias}' 不存在"
+        if row.get("enabled") is False:
+            return None, f"provider '{alias}' 已禁用，无法使用"
         if not resolve_base_url(row.get("base_urls"), api_type):
             hint = f"，或使用 --type gemini/anthropic 切换 {slot}" if api_type == "openai" else ""
             kind = "OpenAI " if api_type == "openai" else f"{api_type} "
@@ -1206,11 +1235,13 @@ class ProviderManager:
     async def switch_embedding(self, alias: str, model: str) -> str:
         """切换 embedding 模型。首次直接激活，后续暂存待迁移。"""
         row = await self._pool.fetchrow(
-            "SELECT id, alias, base_urls, api_key FROM llm_providers WHERE alias = $1",
+            "SELECT id, alias, base_urls, api_key, enabled FROM llm_providers WHERE alias = $1",
             alias,
         )
         if not row:
             return f"provider '{alias}' 不存在"
+        if row.get("enabled") is False:
+            return f"provider '{alias}' 已禁用，无法使用"
 
         # 从 embedding_config 读取 endpoint
         cfg = await self._pool.fetchrow("SELECT endpoint FROM embedding_config WHERE id = 1")

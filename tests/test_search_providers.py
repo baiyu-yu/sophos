@@ -1,12 +1,12 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from sophos import search_providers
 from sophos.search_providers import Key, Provider
 
 
-def provider(kind: str) -> Provider:
-    return Provider(1, "test", kind, [Key(1, "test-key")])
+def provider(kind: str, *, enabled: bool = True) -> Provider:
+    return Provider(1, "test", kind, [Key(1, "test-key")], enabled=enabled)
 
 
 class SearchProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -86,6 +86,51 @@ class SearchProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["results"], [
             {"title": "Perplexity", "url": "https://example.com/pplx", "content": "片段"},
         ])
+
+    async def test_disabled_provider_is_not_auto_selected(self) -> None:
+        disabled = Provider(1, "off", "tavily", [Key(1, "k")], enabled=False)
+        enabled = Provider(2, "on", "tavily", [Key(2, "k")], enabled=True)
+        with (
+            patch.dict(search_providers._providers, {"off": disabled, "on": enabled}, clear=True),
+            patch.dict(search_providers._selections, {"web_search": None}, clear=True),
+        ):
+            self.assertIs(search_providers.resolve("web_search"), enabled)
+
+    async def test_disabling_provider_selected_by_tool_is_rejected(self) -> None:
+        selected = provider("tavily")
+        with (
+            patch.dict(search_providers._providers, {"test": selected}, clear=True),
+            patch.dict(search_providers._selections, {"web_search": "test"}, clear=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "无法禁用服务商 'test'.*web_search"):
+                await search_providers.set_enabled("test", False)
+
+    async def test_set_enabled_persists_and_reloads(self) -> None:
+        pool = AsyncMock()
+        with (
+            patch.dict(
+                search_providers._providers,
+                {"test": provider("tavily", enabled=False)},
+                clear=True,
+            ),
+            patch.object(search_providers, "_require_pool", return_value=pool),
+            patch.object(search_providers, "reload", AsyncMock()) as reload_mock,
+        ):
+            await search_providers.set_enabled("test", True)
+
+        pool.execute.assert_awaited_once_with(
+            "UPDATE search_providers SET enabled = $2 WHERE alias = $1", "test", True,
+        )
+        reload_mock.assert_awaited_once()
+
+    async def test_disabled_provider_cannot_be_selected_for_tool(self) -> None:
+        with patch.dict(
+            search_providers._providers,
+            {"test": provider("tavily", enabled=False)},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "已禁用"):
+                search_providers.validate_selection("web_search", "test")
 
     async def test_deepseek_fetch_reports_failed_url(self) -> None:
         calls = []

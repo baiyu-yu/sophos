@@ -113,7 +113,8 @@ async def list_tools(request: web.Request) -> web.Response:
                 "options": [
                     {"alias": p["alias"], "kind": p["kind"], "keys": len(p["keys"])}
                     for p in await search_providers.list_providers()
-                    if search_providers.TOOL_CAPABILITY[info["name"]]
+                    if p.get("enabled", True)
+                    and search_providers.TOOL_CAPABILITY[info["name"]]
                     in search_providers.KINDS[p["kind"]].capabilities
                 ],
             }
@@ -251,7 +252,9 @@ async def get_image_generation_config(request: web.Request) -> web.Response:
     pool: asyncpg.Pool = request.app["pool"]
     config = await load_image_config(pool)
 
-    provider_rows = await pool.fetch("SELECT alias, models FROM llm_providers ORDER BY created_at")
+    provider_rows = await pool.fetch(
+        "SELECT alias, models FROM llm_providers WHERE enabled = true ORDER BY created_at"
+    )
     available_providers: list[str] = []
     provider_models: dict[str, list[str]] = {}
     for row in provider_rows:
@@ -283,12 +286,14 @@ async def update_image_generation_config(request: web.Request) -> web.Response:
             raise web.HTTPBadRequest(reason=str(exc)) from exc
 
         for slot in slots:
-            exists = await pool.fetchval(
-                "SELECT 1 FROM llm_providers WHERE alias = $1",
+            provider = await pool.fetchrow(
+                "SELECT enabled FROM llm_providers WHERE alias = $1",
                 slot["provider_alias"],
             )
-            if not exists:
+            if provider is None:
                 raise web.HTTPBadRequest(reason=f"供应商 '{slot['provider_alias']}' 不存在")
+            if not provider["enabled"]:
+                raise web.HTTPBadRequest(reason=f"供应商 '{slot['provider_alias']}' 已禁用")
 
         await persist_image_config(
             pool,
@@ -311,12 +316,14 @@ async def update_image_generation_config(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(reason="api_type 必须是 openai 或 gemini")
 
     if provider_alias:
-        exists = await pool.fetchval(
-            "SELECT 1 FROM llm_providers WHERE alias = $1",
+        provider = await pool.fetchrow(
+            "SELECT enabled FROM llm_providers WHERE alias = $1",
             provider_alias,
         )
-        if not exists:
+        if provider is None:
             raise web.HTTPBadRequest(reason=f"供应商 '{provider_alias}' 不存在")
+        if not provider["enabled"]:
+            raise web.HTTPBadRequest(reason=f"供应商 '{provider_alias}' 已禁用")
 
     await persist_image_config(
         pool,

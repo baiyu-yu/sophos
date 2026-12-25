@@ -21,6 +21,8 @@ import {
   RefreshCw,
   Pencil,
   Plus,
+  Power,
+  PowerOff,
   Search,
   Save,
   Trash2,
@@ -52,6 +54,7 @@ interface ProviderItem {
   model_count: number
   active_slots: ActiveSlot[]
   request_policy: Record<string, unknown>
+  enabled: boolean
 }
 
 const message = useMessage()
@@ -63,6 +66,7 @@ const searchPanel = ref<InstanceType<typeof SearchProvidersPanel> | null>(null)
 const loading = ref(false)
 const refreshingModels = ref(new Set<string>())
 const activatingModel = ref(new Set<string>())
+const togglingProviders = ref(new Set<string>())
 
 const SLOT_OPTIONS = [
   { label: '对话回复（default）', key: 'default' },
@@ -331,6 +335,22 @@ async function saveProvider(alias: string) {
   }
 }
 
+async function toggleProviderEnabled(provider: ProviderItem) {
+  if (togglingProviders.value.has(provider.alias)) return
+  togglingProviders.value.add(provider.alias)
+  try {
+    const { data } = await api.put(`/providers/${encodeURIComponent(provider.alias)}/enabled`, {
+      enabled: !provider.enabled,
+    })
+    message.success(data.message)
+    await loadProviders()
+  } catch (error: any) {
+    message.error(error?.response?.data?.reason ?? error?.response?.data?.message ?? '切换模型服务商状态失败')
+  } finally {
+    togglingProviders.value.delete(provider.alias)
+  }
+}
+
 async function removeProvider() {
   if (!deletingProvider.value) return
   try {
@@ -371,6 +391,7 @@ onMounted(loadProviders)
         v-for="provider in providers"
         :key="provider.alias"
         class="provider-card glass-panel-heavy"
+        :class="{ 'provider-card--disabled': !provider.enabled }"
         :bordered="false"
       >
         <div class="provider-card__top">
@@ -387,6 +408,9 @@ onMounted(loadProviders)
             <div>
               <div class="provider-name-row">
                 <h2 class="provider-name">{{ provider.alias }}</h2>
+                <NTag v-if="!provider.enabled" size="small" round :bordered="false" type="warning">
+                  已禁用
+                </NTag>
                 <NTag
                   v-for="slot in provider.active_slots"
                   :key="`${provider.alias}-${slot.key}`"
@@ -413,6 +437,19 @@ onMounted(loadProviders)
             </NButton>
             <NButton quaternary circle @click="beginEdit(provider)">
               <template #icon><Pencil :size="18" /></template>
+            </NButton>
+            <NButton
+              size="small"
+              :quaternary="false"
+              :secondary="true"
+              :loading="togglingProviders.has(provider.alias)"
+              :title="provider.enabled ? '禁用（保留配置）' : '启用'"
+              @click="toggleProviderEnabled(provider)"
+            >
+              <template #icon>
+                <component :is="provider.enabled ? PowerOff : Power" :size="15" />
+              </template>
+              {{ provider.enabled ? '禁用' : '启用' }}
             </NButton>
             <NButton quaternary circle @click="openDeleteDrawer(provider)">
               <template #icon><Trash2 :size="18" /></template>
@@ -539,7 +576,7 @@ onMounted(loadProviders)
                 <NDropdown
                   trigger="click"
                   :options="SLOT_OPTIONS"
-                  :disabled="activatingModel.has(`${provider.alias}:${model}:default`)"
+                  :disabled="!provider.enabled || activatingModel.has(`${provider.alias}:${model}:default`)"
                   @select="(slot: string) => activateModel(provider, model, slot)"
                 >
                   <NButton size="tiny" tertiary>设为…</NButton>
@@ -687,6 +724,10 @@ onMounted(loadProviders)
 
 .provider-card {
   padding: 18px;
+}
+
+.provider-card--disabled {
+  opacity: 0.72;
 }
 
 .provider-card :deep(.n-card__content) {

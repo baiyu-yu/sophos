@@ -87,6 +87,7 @@ interface ProviderInfo {
   alias: string
   models: string[]
   base_urls: Record<string, string>
+  enabled: boolean
 }
 
 interface RunSummary {
@@ -320,7 +321,7 @@ const toolOptions = computed(() =>
 )
 
 function providerOptions() {
-  return providers.value.map((p) => ({ label: p.alias, value: p.alias }))
+  return providers.value.filter(p => p.enabled).map((p) => ({ label: p.alias, value: p.alias }))
 }
 
 function modelOptions(slot: string) {

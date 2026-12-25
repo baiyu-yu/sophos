@@ -1,4 +1,4 @@
-"""Offline migration from any schema v5-v13 database to the merged schema.
+"""Offline migration from any schema v5-v14 database to the merged schema.
 
 The plugin branch and main added independent schema changes on top of v5 and
 collided on the version numbers 6 and 7.  This migration upgrades either
@@ -9,6 +9,8 @@ v14 moves the old fork media directory into FileStore and records the legacy
 image code in ``media_images``.  The import runs exactly once, while the
 schema version is still below v14; imported legacy files are removed only after
 the database transaction commits, so a failed upgrade can be safely retried.
+
+v15 adds the per-provider enabled switch for model and search providers.
 """
 
 from __future__ import annotations
@@ -170,6 +172,12 @@ async def _migrate_existing_table_columns(conn: asyncpg.Connection) -> None:
         ADD COLUMN IF NOT EXISTS key_id INTEGER
         REFERENCES search_provider_keys(id) ON DELETE SET NULL
         """
+    )
+    await conn.execute(
+        "ALTER TABLE llm_providers ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE"
+    )
+    await conn.execute(
+        "ALTER TABLE search_providers ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE"
     )
 
 

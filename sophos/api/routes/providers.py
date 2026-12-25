@@ -176,6 +176,25 @@ async def update_provider(request: web.Request) -> web.Response:
     return web.json_response({"message": result}, status=status)
 
 
+@routes.put("/api/providers/{alias}/enabled")
+async def set_provider_enabled(request: web.Request) -> web.Response:
+    """启用或禁用 provider，保留其配置。"""
+    provider_mgr: ProviderManager = request.app["provider_mgr"]
+    alias = request.match_info["alias"]
+    payload = await request.json()
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise web.HTTPBadRequest(reason="enabled 必须是布尔值")
+    result = await provider_mgr.set_enabled(alias, enabled)
+    if "不存在" in result:
+        status = 404
+    elif "无法" in result:
+        status = 400
+    else:
+        status = 200
+    return web.json_response({"message": result}, status=status)
+
+
 @routes.delete("/api/providers/{alias}")
 async def delete_provider(request: web.Request) -> web.Response:
     """删除 provider。"""
