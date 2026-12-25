@@ -446,14 +446,22 @@ class OneBotConnectionManager:
             heartbeat=30,
         ) as ws:
             api = OneBotAPI(ws)
-            holder: dict[str, Any] = {"adapter": None}
+            holder: dict[str, Any] = {"adapter": None, "pending_events": []}
             pump = asyncio.create_task(self._read_loop(record, ws, api, holder))
             try:
-                adapter = await self._ensure_adapter(record, api, holder)
+                adapter = await self._ensure_adapter(record, api)
+                holder["adapter"] = adapter
                 self._router.register(adapter)
                 status.state = STATE_CONNECTED
                 status.attempts = 0
                 status.connected_at = datetime.now(UTC).isoformat()
+                # Events may arrive while the adapter is still being identified.
+                # Dispatch them now without ever blocking the read loop on setup.
+                pending_events = holder["pending_events"]
+                holder["pending_events"] = []
+                for event in pending_events:
+                    if self._on_event is not None:
+                        asyncio.create_task(self._dispatch(adapter, event))
                 await pump
             finally:
                 pump.cancel()
@@ -467,11 +475,7 @@ class OneBotConnectionManager:
         self,
         record: ConnectionRecord,
         api: OneBotAPI,
-        holder: dict[str, Any],
     ) -> MessagingAdapter:
-        existing = holder.get("adapter")
-        if existing is not None:
-            return existing
         self_id = ""
         nickname = ""
         implementation = "onebot11"
@@ -502,7 +506,6 @@ class OneBotConnectionManager:
             binding_name=f"connection-{record.id}",
             file_store=self._file_store,
         )
-        holder["adapter"] = adapter
         status = self._status.setdefault(record.id, ConnectionStatus())
         status.self_id = self_id
         status.nickname = nickname
@@ -526,12 +529,10 @@ class OneBotConnectionManager:
                     continue
                 adapter = holder.get("adapter")
                 if adapter is None:
-                    try:
-                        adapter = await self._ensure_adapter(record, api, holder)
-                        self._router.register(adapter)
-                    except Exception as exc:  # noqa: BLE001 - 事件不应打断连接
-                        logger.warning("OneBot 连接 %s 建立适配器失败：%s", record.name, exc)
-                        continue
+                    # Do not call API methods from here: their responses can only be
+                    # dispatched by this read loop, so awaiting setup here deadlocks.
+                    holder["pending_events"].append(event)
+                    continue
                 if self._on_event is not None:
                     asyncio.create_task(self._dispatch(adapter, event))
             elif message.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):

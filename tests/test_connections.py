@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import unittest
+from types import SimpleNamespace
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from sophos.api.routes.connections import routes
 from sophos.connections import (
     ConnectionNotFoundError,
+    ConnectionRecord,
     ConnectionValidationError,
     OneBotConnectionManager,
 )
@@ -228,6 +232,50 @@ class ConnectionValidationTests(unittest.TestCase):
         for value in ("", "http://127.0.0.1:3001"):
             with self.assertRaises(ConnectionValidationError):
                 OneBotConnectionManager._validate_url(value)
+
+
+class _FakeWebSocket:
+    def __init__(self, messages: list[SimpleNamespace]) -> None:
+        self._messages = messages
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        for message in self._messages:
+            yield message
+
+
+class _NoApiCall:
+    """Read loop must never call the protocol while adapter setup is in flight."""
+
+    async def call(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("read loop performed an API call before the adapter was ready")
+
+    def dispatch(self, data: dict[str, Any]) -> dict[str, Any]:
+        return data
+
+
+class ConnectionReadLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_early_events_are_queued_without_blocking_read_loop(self) -> None:
+        manager = OneBotConnectionManager(
+            pool=None,  # type: ignore[arg-type]
+            platform_store=None,  # type: ignore[arg-type]
+            router=None,  # type: ignore[arg-type]
+            message_service=None,
+            store=None,
+            provider_mgr=None,
+        )
+        event = {"post_type": "message", "message_type": "private", "user_id": 1, "message": "hi"}
+        websocket = _FakeWebSocket(
+            [SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps(event))]
+        )
+        holder: dict[str, Any] = {"adapter": None, "pending_events": []}
+        record = ConnectionRecord(id=1, name="测试", ws_url="ws://127.0.0.1:3001")
+
+        await manager._read_loop(record, websocket, _NoApiCall(), holder)  # type: ignore[arg-type]
+
+        self.assertEqual(holder["pending_events"], [event])
 
 
 if __name__ == "__main__":
