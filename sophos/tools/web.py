@@ -147,7 +147,7 @@ class ViewImageTool(Tool):
         vision_provider = context.get("vision_provider")
         if not vision_provider:
             return {"error": "vision provider 未配置"}
-        from sophos.vision import compute_hash, describe_image, maybe_gif_to_grid
+        from sophos.vision import describe_image, maybe_gif_to_grid
 
         code = ""
         path: str | None = None
@@ -160,15 +160,16 @@ class ViewImageTool(Tool):
         if image_code:
             from sophos import media
 
-            found = media.read_image(image_code)
+            if file_store is None:
+                return {"error": "文件存储未初始化，无法按图片编码读取图片"}
+            found = await media.read_image_meta(image_code, file_store=file_store)
             if found is None:
                 return {
                     "error": "图片编码不存在或尚未保存到本地",
                     "hint": "编码必须是上下文 [图片(编码): …] 里的那串十六进制；不要自己构造编码。",
                 }
-            code, _path, data = found
+            code, _path, data, mime_type = found
             path = str(_path)
-            mime_type = media.mime_for_path(_path)
         elif file_id is not None:
             if file_store is None:
                 return {"error": "文件存储未初始化，无法按 file_id 读取图片"}
@@ -193,6 +194,23 @@ class ViewImageTool(Tool):
                     return {"error": f"抓取失败: {e}"}
                 mime_type = stored.mime_type
                 resolved_file_id = stored.id
+                # 保留 fork 的 image_code 工作流：把查看过的网络图片也登记为可再次发送的图片编码。
+                if stored.phash:
+                    from sophos import media
+
+                    try:
+                        saved = await media.save_image_bytes(
+                            data,
+                            stored.mime_type,
+                            code=stored.phash,
+                            file_store=file_store,
+                        )
+                        if saved:
+                            code = saved
+                            found_path = await media.find_image(saved, file_store=file_store)
+                            path = str(found_path) if found_path else None
+                    except Exception as exc:
+                        logger.warning("view_image 登记图片编码失败: %s", exc)
             else:
                 try:
                     async with (
@@ -211,17 +229,6 @@ class ViewImageTool(Tool):
                     logger.warning("view_image 抓取失败 url=%s: %s", url, e)
                     return {"error": f"抓取失败: {e}", "hint": _URL_HINT}
                 mime_type = ct.split(";")[0].strip()
-                from sophos import media
-
-                try:
-                    hash_str = await compute_hash(data)
-                    if hash_str:
-                        saved = media.save_image_bytes(data, mime_type, code=hash_str)
-                        if saved:
-                            code = saved
-                            path = str(media.find_image(saved) or "")
-                except Exception as exc:  # 落盘失败不影响描述
-                    logger.warning("view_image 保存图片失败: %s", exc)
         else:
             return {
                 "error": "必须提供 file_id、url 或 image_code",

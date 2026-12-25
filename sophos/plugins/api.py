@@ -56,6 +56,7 @@ class PluginRuntime:
     pool: Any | None = None
     provider_mgr: Any | None = None
     memory_store: Any | None = None
+    file_store: Any | None = None
     http: aiohttp.ClientSession | None = None
 
     def adapter_capabilities(self) -> set[str]:
@@ -79,6 +80,7 @@ class PluginRuntime:
             "store": self.store,
             "pool": self.pool,
             "provider_mgr": self.provider_mgr,
+            "file_store": self.file_store,
             "adapter_capabilities": self.adapter_capabilities(),
             "timezone": str(runtime_config.get("timezone") or settings.timezone),
         }

@@ -77,7 +77,10 @@ class SendImageTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        found = media.read_image(params.get("image_code"))
+        file_store = context.get("file_store")
+        if file_store is None:
+            return {"error": "文件存储未初始化，无法读取图片编码"}
+        found = await media.read_image(params.get("image_code"), file_store=file_store)
         if found is None:
             return {"error": _MISSING_CODE_HINT}
         code, path, data = found
@@ -154,12 +157,15 @@ class SaveImageTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        found = media.read_image(params.get("image_code"))
+        file_store = context.get("file_store")
+        if file_store is None:
+            return {"error": "文件存储未初始化，无法读取图片编码"}
+        found = await media.read_image(params.get("image_code"), file_store=file_store)
         if found is None:
             return {"error": _MISSING_CODE_HINT}
         code, path, data = found
         upload = bool(params.get("upload"))
-        url = media.public_url(code)
+        url = await media.public_url(code, file_store=file_store)
         if not upload:
             return {
                 "status": "ok",
@@ -176,7 +182,11 @@ class SaveImageTool(Tool):
             return {"error": "未配置图床地址（设置 → 图片 → 图床地址），无法上传"}
         try:
             async with aiohttp.ClientSession() as session:
-                result = await image_host.upload_local_image(code, session=session)
+                result = await image_host.upload_local_image(
+                    code,
+                    session=session,
+                    file_store=file_store,
+                )
         except image_host.ImageHostError as exc:
             return {"error": str(exc)}
         return {"status": "ok", "uploaded": True, **result}

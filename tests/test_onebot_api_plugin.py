@@ -4,13 +4,14 @@ import base64
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from sophos import media
 from sophos.adapter_router import AdapterRouter
+from sophos.file_store import FileStore
 from sophos.platform import ConversationKind, ConversationRef
 from sophos.plugins import MemoryPluginStateStore, PluginManager
 from sophos.toolkit.runtime import build_registry
+from tests.test_file_store import _FakeFilePool, _make_png
 
 PLUGINS_DIR = Path(__file__).resolve().parent.parent / "plugins"
 
@@ -61,6 +62,9 @@ class _FakeMessageService:
 
 class OneBotApiPluginTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.file_store = FileStore(_FakeFilePool(), data_dir=self._tmp.name)
         self.registry = build_registry()
         self.router = AdapterRouter()
         self.router.register(_FakeAdapter())
@@ -70,6 +74,7 @@ class OneBotApiPluginTests(unittest.IsolatedAsyncioTestCase):
             state_store=MemoryPluginStateStore(),
             adapter_router=self.router,
             message_service=_FakeMessageService(),
+            file_store=self.file_store,
         )
         await self.manager.init()
         self.context = {"adapter_capabilities": set(), "conversation_id": 2}
@@ -257,27 +262,29 @@ class OneBotApiPluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("snowluma", result["source"].lower())
 
     async def test_avatar_accepts_chat_image_code(self) -> None:
-        image_bytes = b"\x89PNG\r\n\x1a\nfake-avatar"
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(media, "media_root", lambda: Path(tmp)):
-            code = media.save_image_bytes(image_bytes, "image/png")
-            self.assertIsNotNone(code)
-            result = await self.registry.execute(
-                "onebot_call",
-                {"action": "set_qq_avatar", "params": {"file": code}},
-                self.context,
-            )
+        image_bytes = _make_png()
+        code = await media.save_image_bytes(
+            image_bytes,
+            "image/png",
+            file_store=self.file_store,
+        )
+        self.assertIsNotNone(code)
+        result = await self.registry.execute(
+            "onebot_call",
+            {"action": "set_qq_avatar", "params": {"file": code}},
+            self.context,
+        )
         self.assertTrue(result["ok"], msg=str(result))
         expected = "base64://" + base64.b64encode(image_bytes).decode("ascii")
         self.assertEqual(result["data"]["params"]["file"], expected)
 
     async def test_avatar_rejects_unknown_media_token(self) -> None:
         token = "00f003f007f01fe03e6024c0cf813f00fb0ffe13f642c49f080800000"
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(media, "media_root", lambda: Path(tmp)):
-            result = await self.registry.execute(
-                "onebot_call",
-                {"action": "set_qq_avatar", "params": {"file": token}},
-                self.context,
-            )
+        result = await self.registry.execute(
+            "onebot_call",
+            {"action": "set_qq_avatar", "params": {"file": token}},
+            self.context,
+        )
         self.assertFalse(result["ok"])
         self.assertIn("图片编码", result["hint"])
         self.assertIn("file 标识", result["hint"])

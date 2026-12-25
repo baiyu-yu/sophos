@@ -194,6 +194,7 @@ async def start() -> None:
         pool=pool,
         provider_mgr=provider_mgr,
         memory_store=memory_store,
+        file_store=file_store,
     )
     await plugin_manager.init()
 

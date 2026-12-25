@@ -39,7 +39,7 @@ services:
       - ./logs:/app/logs
       - ./plugins:/app/plugins
       - ./data/sophos:/app/data
-      # 保留 fork 版本已有的媒体目录，避免升级时丢失历史图片/文件。
+      # 旧版媒体目录，供 v14 一次性迁移读取；迁移完成后可移除该挂载。
       - ./data/media:/app/data/media
     healthcheck:
       test:

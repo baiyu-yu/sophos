@@ -99,16 +99,22 @@ async def upload_image(
     return url
 
 
-async def upload_local_image(value: Any, *, session: aiohttp.ClientSession | None = None) -> dict[str, Any]:
+async def upload_local_image(
+    value: Any,
+    *,
+    session: aiohttp.ClientSession | None = None,
+    file_store: Any,
+) -> dict[str, Any]:
     """上传本地已保存的图片，返回 {code, path, url}。"""
-    found = media.read_image(value)
+    found = await media.read_image_meta(value, file_store=file_store)
     if found is None:
         raise ImageHostError("图片编码不存在或尚未保存到本地")
-    code, path, data = found
+    code, path, data, mime_type = found
+    extension = media.extension_for_mime(mime_type) or "png"
     url = await upload_image(
         data,
-        filename=path.name,
-        mime_type=media.mime_for_path(path),
+        filename=f"{code}.{extension}",
+        mime_type=mime_type,
         session=session,
     )
     return {"code": code, "path": str(path), "url": url}

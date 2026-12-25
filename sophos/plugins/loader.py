@@ -103,6 +103,7 @@ class PluginManager:
         pool: Any | None = None,
         provider_mgr: Any | None = None,
         memory_store: Any | None = None,
+        file_store: Any | None = None,
         http_session: aiohttp.ClientSession | None = None,
     ) -> None:
         self._plugin_dir = Path(plugin_dir if plugin_dir is not None else settings.plugins_dir)
@@ -115,6 +116,7 @@ class PluginManager:
             pool=pool,
             provider_mgr=provider_mgr,
             memory_store=memory_store,
+            file_store=file_store,
             http=http_session,
         )
         self._http = http_session

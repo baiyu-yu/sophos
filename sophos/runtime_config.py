@@ -211,9 +211,10 @@ _SPECS: dict[str, ConfigSpec] = {
         _spec(
             "media_dir",
             "str",
-            "图片保存目录",
+            "旧版图片目录",
             "图片存储",
-            "图片识别时把原图落盘的目录，容器里建议挂载持久卷（例如 /app/data/media）。",
+            "仅用于升级迁移：离线升级器会一次性把该目录中的旧图片编码导入 FileStore，"
+            "成功后删除旧文件。新图片统一保存在 FileStore 中。",
             requires_restart=True,
         ),
         _spec(

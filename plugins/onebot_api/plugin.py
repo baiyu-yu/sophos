@@ -163,7 +163,11 @@ def _is_direct_reference(text: str) -> bool:
     return bool(_WINDOWS_PATH_RE.match(text))
 
 
-def _resolve_image_param(value: Any) -> tuple[str, str | None]:
+async def _resolve_image_param(
+    value: Any,
+    *,
+    file_store: Any | None,
+) -> tuple[str, str | None]:
     """把图片参数解析成协议端可用的形式。
 
     返回 ``(kind, payload)``：``kind`` 为 ``code``（payload 是 base64:// 数据）、
@@ -172,7 +176,9 @@ def _resolve_image_param(value: Any) -> tuple[str, str | None]:
     text = str(value or "").strip()
     if not text or _is_direct_reference(text):
         return ("direct", None)
-    found = media_store.read_image(text)
+    if file_store is None:
+        return ("unknown", None)
+    found = await media_store.read_image(text, file_store=file_store)
     if found is None:
         return ("unknown", None)
     _code, _path, image_data = found
@@ -628,7 +634,10 @@ class OneBotApiPlugin:
                     and not _is_missing(call_params.get(name))
                 ):
                     # 聊天图片编码（上下文里的 [图片(编码)]）在本地有文件，转成 base64:// 给协议端。
-                    kind, resolved = _resolve_image_param(call_params[name])
+                    kind, resolved = await _resolve_image_param(
+                        call_params[name],
+                        file_store=api.runtime.file_store,
+                    )
                     if kind == "unknown":
                         raw_value = str(call_params[name]).strip()
                         return {

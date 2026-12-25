@@ -34,7 +34,7 @@ Vite 开发服务器监听 `5173` 并将 `/api` 代理到后端的 `8080` 端口
 
 ## 设置与模型
 
-WebUI「设置」页会列出全部运行时可调配置（按分组显示：身份与时间、对话与上下文、命令与触发、模型参数、视觉、图片存储、失败告警、联网、工作流、数据清理、日志与网络），每项带说明与默认值，保存即写入数据库并立即生效；只有标注「重启生效」的少数项（日志轮转、图片保存目录）需要重启。`.env` 只提供首次启动的默认值，除数据库地址、WebUI 密码、插件目录等启动引导项外，其余都不必改 `.env`。
+WebUI「设置」页会列出全部运行时可调配置（按分组显示：身份与时间、对话与上下文、命令与触发、模型参数、视觉、图片存储、失败告警、联网、工作流、数据清理、日志与网络），每项带说明与默认值，保存即写入数据库并立即生效；只有标注「重启生效」的少数项（日志轮转、旧版图片目录）需要重启。`.env` 只提供首次启动的默认值，除数据库地址、WebUI 密码、插件目录等启动引导项外，其余都不必改 `.env`。
 
 - **命令前缀**：WebUI「设置」页可改，支持 1–3 个字符（如 `!`、`/`），保存后立即生效；`.` 始终兼容，中文句号「。」也会被识别。
 - **触发正则**：WebUI「设置」页每行一条，群聊消息匹配任意一条正则即触发回复（不受 @ 与概率限制），支持 Python 正则、最多 50 条；也可在聊天里用 `.trigger regex add/remove/list/clear` 管理。
@@ -48,17 +48,17 @@ WebUI「设置」页会列出全部运行时可调配置（按分组显示：身
 
 ## 图片与图床
 
-图片识别时 Sophos 会把原图保存到本地（默认 `data/media`，可在「设置 → 图片存储」修改），上下文里的 `[图片(<hash>): 描述]` 中的 `<hash>` 就是**图片编码**。QQ 的图片 URL 会过期，但图片编码不会——模型可以用编码重新发送同一张图：
+图片识别和消息附件统一使用 FileStore 保存原图（默认 `data/files/blobs`，由 `DATA_DIR` 决定）。图片编码保存在 `media_images` 表里，映射到 FileStore 的文件记录；上下文里的 `[图片(<hash>): 描述]` 中的 `<hash>` 就是**图片编码**。QQ 的图片 URL 会过期，但图片编码不会——模型可以用编码重新发送同一张图：
 
 - `send_image(image_code, text="")`：把本地图片发回当前会话（可带文字）。
 - `save_image(image_code, upload=false)`：返回本地路径；`upload=true` 时上传到你配置的图床，返回长期可用的 URL。
-- `view_image(url)`：查看网络图片，同时会把图片落盘并返回 `code`，之后可以用 `send_image` 复用。
+- `view_image(url)`：查看网络图片，同时把图片登记到 FileStore，并返回 `file_id` 与兼容旧流程的 `code`，之后可以用 `send_image` 复用。
   聊天里收到的图片请直接用 `image_code`（模型不应自己拼 URL）；`url` 只用于网页/搜索结果里实际看到的图片链接。
 - 图床配置**只**在 `save_image(upload=true)` 上传时使用，`view_image` 不会读取图床地址。
 
 图床在「设置 → 图片存储」配置：**图床地址**（multipart POST 接口）、**文件字段名**（默认 `file`）、**图床 Token**（以 `Authorization: Bearer <token>` 发送）。另外可设置「图片对外访问前缀」（如 `https://bot.example.com/media`），Sophos 自带 `GET /media/<文件名>` 公开访问路由，配合反代即可作为长期图片链接。
 
-图片文件按内容/感知哈希命名，重复图片只存一份；如需持久保留，容器部署时把媒体目录挂到宿主机卷（`./data/media:/app/data/media`）。
+FileStore 按 SHA-256 内容寻址，消息附件、头像、表情和图片编码共用同一份去重存储；如需持久保留，容器部署时挂载数据目录（`./data/sophos:/app/data`）。升级前的旧图片位于 `./data/media`，v14 迁移完成后即可移除该挂载。
 
 ## 权限与 Master
 
@@ -115,7 +115,7 @@ OneBot 11 连接不再写死在环境变量里，由 WebUI 的「协议端」页
 
 ## 数据库升级
 
-本版本使用合并后的 schema **v13**。插件分支的 v6/v7 与主线的 v6~v12 在版本号上重叠，
+本版本使用合并后的 schema **v14**。插件分支的 v6/v7 与主线的 v6~v12 在版本号上重叠，
 因此升级前请停止 Sophos，再执行一次离线迁移：
 
 ```bash
@@ -126,11 +126,17 @@ uv run python -m sophos.migrate_schema
 docker compose run --rm sophos python -m sophos.migrate_schema
 ```
 
-迁移同时兼容从 v5~v12 升级（包括旧插件分支的 v6/v7 与主线 v6~v12）。它会补齐两边的
+迁移同时兼容从 v5~v13 升级（包括旧插件分支的 v6/v7 与主线 v6~v13）。它会补齐两边的
 新增表和字段，保留插件配置、协议端连接、消息与适配器绑定，以及主线新增的文件、头像、
 表情等数据。旧 `adapter_bindings.external_id_namespace` 会转存到绑定的
 `metadata.legacy_external_id_namespace`，旧 `attachments.storage_ref` 也会保留，避免
-迁移时丢失历史数据。未迁移直接启动会收到 `unsupported database schema version ...`
+迁移时丢失历史数据。
+
+v14 还会做一次性的旧图片迁移：读取 `bot_config.media_dir`（默认 `data/media`）下符合
+`<图片编码>.<扩展名>` 的文件，导入 FileStore 并在 `media_images` 中记录编码 → 文件映射。
+数据库事务提交后才删除已成功导入的旧文件；迁移失败时保留旧文件，可安全重跑。升级后
+新图片统一保存在 FileStore 的 `data/files/blobs` 中，旧消息里的图片编码、`/media/<编码>.<扩展名>`
+链接和图片工具继续可用。未迁移直接启动会收到 `unsupported database schema version ...`
 错误，这是预期行为。
 
 ## 容器集成验证

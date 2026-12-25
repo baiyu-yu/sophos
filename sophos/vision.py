@@ -280,12 +280,20 @@ async def describe_loaded_image(
     conversation_id: int | None = None,
     on_first_token: FirstTokenCallback | None = None,
     attempts: int = 1,
+    file_store: FileStore | None = None,
 ) -> dict[str, Any]:
     """对已下载并算好 phash 的图片执行缓存查询 → 探索/利用。"""
-    # 兼容 fork 的图片编码：同一图片也会落盘到 media 目录，供 image_code 工具再次发送。
-    saved_code = media.save_image_bytes(image_data, mime_type, code=phash)
-    if saved_code is None:
-        logger.debug("Image hash=%s not persisted to media dir", phash)
+    # 兼容 fork 的图片编码：在 media_images 里记录 phash → FileStore 文件，
+    # 供 image_code 工具再次发送和内嵌图片链接访问。
+    if file_store is not None:
+        saved_code = await media.save_image_bytes(
+            image_data,
+            mime_type,
+            code=phash,
+            file_store=file_store,
+        )
+        if saved_code is None:
+            logger.debug("Image hash=%s not persisted to media mapping", phash)
     entry = await get_or_create_cache_entry(pool, phash)
 
     if vision_provider is not None and should_explore(entry):
@@ -355,6 +363,7 @@ async def process_image_segment(
     conversation_id: int | None = None,
     on_first_token: FirstTokenCallback | None = None,
     attempts: int = 1,
+    file_store: FileStore | None = None,
 ) -> dict[str, Any] | None:
     """处理单张图片：下载 → 哈希 → 缓存查询 → 探索/利用。
 
@@ -379,6 +388,7 @@ async def process_image_segment(
         conversation_id=conversation_id,
         on_first_token=on_first_token,
         attempts=attempts,
+        file_store=file_store,
     )
 
 
@@ -459,6 +469,7 @@ async def process_message_images(
             conversation_id=conversation_id,
             on_first_token=on_first_token,
             attempts=attempts,
+            file_store=file_store,
         )
         if sticker_store is not None and seg_data.get("is_sticker") and conversation_id is not None:
             try:

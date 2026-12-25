@@ -1,7 +1,11 @@
+import tempfile
 import unittest
-from unittest.mock import AsyncMock
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from sophos import migrate_schema
+from sophos.file_store import InvalidImageError
 
 
 class SchemaMigrationDDLTests(unittest.TestCase):
@@ -73,6 +77,53 @@ class SchemaMigrationStepTests(unittest.IsolatedAsyncioTestCase):
             "tool_usage\n        ADD COLUMN IF NOT EXISTS key_id",
         ):
             self.assertTrue(any(expected in sql for sql in statements), expected)
+
+    async def test_legacy_media_import_keeps_old_code_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp)
+            (legacy / "a1b2c3d4.jpg").write_bytes(b"legacy image")
+            conn = AsyncMock()
+            file_store = AsyncMock()
+            file_store.put_bytes.return_value = SimpleNamespace(id=42)
+
+            with patch.object(
+                migrate_schema,
+                "_legacy_media_dir",
+                AsyncMock(return_value=legacy),
+            ):
+                imported, skipped, removable = await migrate_schema._import_legacy_media(
+                    conn, file_store
+                )
+
+            self.assertEqual((imported, skipped), (1, 0))
+            self.assertEqual(removable, [legacy / "a1b2c3d4.jpg"])
+            file_store.put_bytes.assert_awaited_once_with(
+                b"legacy image", kind="image", filename="a1b2c3d4.jpg"
+            )
+            insert_args = conn.execute.await_args.args
+            self.assertEqual(insert_args[1:], ("a1b2c3d4", 42, "a1b2c3d4.jpg"))
+
+    async def test_legacy_media_falls_back_to_generic_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp)
+            (legacy / "deadbeef.png").write_bytes(b"not an image")
+            conn = AsyncMock()
+            file_store = AsyncMock()
+            file_store.put_bytes.side_effect = [
+                InvalidImageError("not an image"),
+                SimpleNamespace(id=7),
+            ]
+
+            with patch.object(
+                migrate_schema,
+                "_legacy_media_dir",
+                AsyncMock(return_value=legacy),
+            ):
+                imported, skipped, _ = await migrate_schema._import_legacy_media(conn, file_store)
+
+            self.assertEqual((imported, skipped), (1, 0))
+            self.assertEqual(file_store.put_bytes.await_args_list[1].kwargs["kind"], "file")
+            self.assertEqual(conn.execute.await_args.args[1:], ("deadbeef", 7, "deadbeef.png"))
 
 
 if __name__ == "__main__":

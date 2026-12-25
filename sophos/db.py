@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -197,6 +197,15 @@ CREATE TABLE files (
     stored          BOOLEAN         NOT NULL DEFAULT false,
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
     last_used_at    TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_MEDIA_IMAGES_TABLE = """\
+CREATE TABLE IF NOT EXISTS media_images (
+    code            TEXT            PRIMARY KEY,
+    file_id         BIGINT          NOT NULL REFERENCES files(id) ON DELETE RESTRICT,
+    filename        TEXT            NOT NULL,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
 );
 """
 
@@ -775,6 +784,10 @@ _CREATE_INDEXES = [
     WHERE file_id IS NOT NULL;
     """,
     """\
+    CREATE INDEX idx_media_images_file
+    ON media_images (file_id);
+    """,
+    """\
     CREATE INDEX idx_files_md5
     ON files (md5);
     """,
@@ -924,6 +937,7 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_CONVERSATIONS_TABLE,
                 _CREATE_MESSAGES_TABLE,
                 _CREATE_FILES_TABLE,
+                _CREATE_MEDIA_IMAGES_TABLE,
                 _CREATE_ATTACHMENTS_TABLE,
                 _CREATE_IMAGE_ASSETS_TABLE,
                 _CREATE_AVATARS_TABLE,

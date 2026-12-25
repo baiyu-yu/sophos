@@ -34,6 +34,7 @@ _LOW_WATERMARK_DENOMINATOR = 10
 # Pinned-tier tables protect files from cache quota eviction.
 CACHE_REF_TABLES: tuple[tuple[str, str], ...] = (("attachments", "file_id"),)
 PINNED_REF_TABLES: tuple[tuple[str, str], ...] = (
+    ("media_images", "file_id"),
     ("image_assets", "file_id"),
     ("avatars", "file_id"),
     ("stickers", "file_id"),

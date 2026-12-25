@@ -53,6 +53,7 @@ class _FakeFilePool:
         self.files: dict[int, dict] = {}
         self.by_sha256: dict[bytes, int] = {}
         self.attachments: list[dict] = []
+        self.media_images: dict[str, dict] = {}
         self.next_id = 1
 
     async def fetchrow(self, sql: str, *args):
@@ -115,6 +116,8 @@ class _FakeFilePool:
                 return None
             if any(a["file_id"] == fid for a in self.attachments):
                 return None
+            if any(media["file_id"] == fid for media in self.media_images.values()):
+                return None
             del self.files[fid]
             self.by_sha256.pop(row["sha256"], None)
             return dict(row)
@@ -129,7 +132,15 @@ class _FakeFilePool:
                 "cache_count": len(stored_rows),
                 "cache_bytes": sum(r["size_bytes"] for r in stored_rows),
             }
-        if "JOIN image_assets ref" in q or "JOIN avatars ref" in q or "JOIN stickers ref" in q:
+        if q.startswith("SELECT file_id, filename FROM media_images WHERE code = $1"):
+            row = self.media_images.get(str(args[0]))
+            return dict(row) if row else None
+        if (
+            "JOIN media_images ref" in q
+            or "JOIN image_assets ref" in q
+            or "JOIN avatars ref" in q
+            or "JOIN stickers ref" in q
+        ):
             return {"count": 0, "bytes": 0}
         raise AssertionError(f"Unexpected fetchrow SQL: {q}")
 
@@ -171,6 +182,14 @@ class _FakeFilePool:
             if row:
                 row["last_used_at"] = datetime.now(tz=UTC)
             return "UPDATE 1"
+        if q.startswith("INSERT INTO media_images"):
+            code, file_id, filename = args
+            self.media_images[str(code)] = {
+                "code": str(code),
+                "file_id": int(file_id),
+                "filename": str(filename),
+            }
+            return "INSERT 0 1"
         raise AssertionError(f"Unexpected execute SQL: {q}")
 
 

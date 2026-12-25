@@ -1,20 +1,35 @@
-"""Offline migration from any schema v5-v12 database to the merged schema.
+"""Offline migration from any schema v5-v13 database to the merged schema.
 
 The plugin branch and main added independent schema changes on top of v5 and
 collided on the version numbers 6 and 7.  This migration upgrades either
 lineage (and any intermediate main schema) to the combined canonical schema.
 Stop Sophos before running this module, then restart it.
+
+v14 moves the old fork media directory into FileStore and records the legacy
+image code in ``media_images``.  The import runs exactly once, while the
+schema version is still below v14; imported legacy files are removed only after
+the database transaction commits, so a failed upgrade can be safely retried.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+from pathlib import Path
 
 import asyncpg
 
-from sophos import db
+from sophos import db, media
 from sophos.config import settings
+from sophos.file_store import (
+    FileStore,
+    FileStoreError,
+    InvalidImageError,
+    StorageQuotaExceededError,
+)
+
+logger = logging.getLogger(__name__)
 
 # Keep the same creation order as db._init_schema so foreign keys are available.
 _TABLE_DDL_NAMES = (
@@ -27,6 +42,7 @@ _TABLE_DDL_NAMES = (
     "_CREATE_CONVERSATIONS_TABLE",
     "_CREATE_MESSAGES_TABLE",
     "_CREATE_FILES_TABLE",
+    "_CREATE_MEDIA_IMAGES_TABLE",
     "_CREATE_ATTACHMENTS_TABLE",
     "_CREATE_IMAGE_ASSETS_TABLE",
     "_CREATE_AVATARS_TABLE",
@@ -157,8 +173,87 @@ async def _migrate_existing_table_columns(conn: asyncpg.Connection) -> None:
     )
 
 
+async def _legacy_media_dir(conn: asyncpg.Connection) -> Path:
+    raw = await conn.fetchval(
+        "SELECT value #>> '{}' FROM bot_config WHERE key = 'media_dir'"
+    )
+    return Path(str(raw or "data/media"))
+
+
+async def _import_legacy_media(
+    conn: asyncpg.Connection,
+    file_store: FileStore,
+) -> tuple[int, int, list[Path]]:
+    """Import old ``data/media/<code>.<ext>`` files into FileStore.
+
+    Returns ``(imported, skipped, removable_paths)``.  Paths are removed by the
+    caller only after the surrounding transaction commits.
+    """
+    legacy_dir = await _legacy_media_dir(conn)
+    if not legacy_dir.is_dir():
+        logger.info("Legacy media directory %s does not exist; nothing to import", legacy_dir)
+        return 0, 0, []
+
+    imported = 0
+    skipped = 0
+    removable: list[Path] = []
+    for path in sorted(legacy_dir.iterdir(), key=lambda item: item.name):
+        if not path.is_file() or not media.FILENAME_RE.match(path.name):
+            continue
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+        except OSError as exc:
+            logger.warning("Skipping unreadable legacy media file %s: %s", path, exc)
+            skipped += 1
+            continue
+
+        stored = None
+        try:
+            stored = await file_store.put_bytes(data, kind="image", filename=path.name)
+        except InvalidImageError:
+            # Old code only saved validated images, but never let one damaged
+            # legacy file block the schema upgrade.  Preserve the bytes as a
+            # generic file and keep the old code → filename mapping.
+            try:
+                stored = await file_store.put_bytes(data, kind="file", filename=path.name)
+            except FileStoreError as exc:
+                logger.warning("Skipping legacy media file %s: %s", path, exc)
+                skipped += 1
+                continue
+        except StorageQuotaExceededError:
+            raise
+        except FileStoreError as exc:
+            logger.warning("Skipping legacy media file %s: %s", path, exc)
+            skipped += 1
+            continue
+
+        await conn.execute(
+            """
+            INSERT INTO media_images (code, file_id, filename)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (code) DO UPDATE SET
+                file_id = EXCLUDED.file_id,
+                filename = EXCLUDED.filename
+            """,
+            path.stem,
+            stored.id,
+            path.name,
+        )
+        imported += 1
+        removable.append(path)
+
+    logger.info(
+        "Legacy media import from %s: imported=%d skipped=%d",
+        legacy_dir,
+        imported,
+        skipped,
+    )
+    return imported, skipped, removable
+
+
 async def migrate() -> None:
     conn = await asyncpg.connect(settings.database_url)
+    removable: list[Path] = []
     try:
         async with conn.transaction():
             version = await conn.fetchval("SELECT version FROM schema_meta WHERE singleton FOR UPDATE")
@@ -182,10 +277,20 @@ async def migrate() -> None:
             for ddl in db._CREATE_INDEXES:
                 await conn.execute(_index_if_not_exists(ddl))
 
+            file_store = FileStore(conn)
+            imported, skipped, removable = await _import_legacy_media(conn, file_store)
+            if imported or skipped:
+                print(f"Legacy media: imported={imported}, skipped={skipped}")
+
             await conn.execute(
                 "UPDATE schema_meta SET version = $1 WHERE singleton",
                 db.SCHEMA_VERSION,
             )
+        for path in removable:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Imported legacy media file %s could not be removed: %s", path, exc)
         print(f"Schema v{db.SCHEMA_VERSION} ready.")
     finally:
         await conn.close()
