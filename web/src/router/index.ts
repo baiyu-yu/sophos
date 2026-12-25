@@ -53,6 +53,16 @@ const router = createRouter({
           component: () => import('@/views/ConnectionsView.vue'),
         },
         {
+          path: 'files',
+          name: 'files',
+          component: () => import('@/views/FilesView.vue'),
+        },
+        {
+          path: 'sandbox',
+          name: 'sandbox',
+          component: () => import('@/views/SandboxView.vue'),
+        },
+        {
           path: 'permissions',
           name: 'permissions',
           component: () => import('@/views/PermissionsView.vue'),

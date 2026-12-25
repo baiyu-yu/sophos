@@ -96,7 +96,7 @@ curl http://127.0.0.1:8080/api/plugins
 
 完整的插件 API、工具参数 Schema、协议端调用示例和安全说明见
 [插件开发文档](docs/plugins.md)。插件状态（启用开关、配置）保存在数据库 `plugins` 表，
-从 schema v5 升级时需要执行一次 `python -m sophos.migrate_plugins`。
+从旧 schema 升级时的数据库迁移步骤见下文「数据库升级」。
 
 插件注册的工具会出现在「工具管理」里，并带有「插件 · 插件名」标识，可以在同一页面
 启停、改描述；从「插件」页面或工具管理页右上角的「上传插件」都能直接上传。
@@ -113,7 +113,25 @@ OneBot 11 连接不再写死在环境变量里，由 WebUI 的「协议端」页
 首次启动会从 `ONEBOT_WS_URL`（Docker 环境为 `CONTAINER_ONEBOT_WS_URL`）生成一条
 「默认连接」作为种子；之后以页面中的配置为准，已经存在的连接不会被 env 覆盖。
 
-从 schema v6 升级时需要执行一次 `python -m sophos.migrate_connections`。
+## 数据库升级
+
+本版本使用合并后的 schema **v13**。插件分支的 v6/v7 与主线的 v6~v12 在版本号上重叠，
+因此升级前请停止 Sophos，再执行一次离线迁移：
+
+```bash
+# 宿主机（uv）
+uv run python -m sophos.migrate_schema
+
+# Docker
+docker compose run --rm sophos python -m sophos.migrate_schema
+```
+
+迁移同时兼容从 v5~v12 升级（包括旧插件分支的 v6/v7 与主线 v6~v12）。它会补齐两边的
+新增表和字段，保留插件配置、协议端连接、消息与适配器绑定，以及主线新增的文件、头像、
+表情等数据。旧 `adapter_bindings.external_id_namespace` 会转存到绑定的
+`metadata.legacy_external_id_namespace`，旧 `attachments.storage_ref` 也会保留，避免
+迁移时丢失历史数据。未迁移直接启动会收到 `unsupported database schema version ...`
+错误，这是预期行为。
 
 ## 容器集成验证
 

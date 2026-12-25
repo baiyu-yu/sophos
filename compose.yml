@@ -26,7 +26,8 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-sophos}:${POSTGRES_PASSWORD:-sophos_dev}@postgres:5432/${POSTGRES_DB:-sophos}
-      ONEBOT_WS_URL: ${CONTAINER_ONEBOT_WS_URL:-ws://10.13.186.67:48086}
+      ONEBOT_WS_URL: ${CONTAINER_ONEBOT_WS_URL:-ws://host.docker.internal:3001}
+      DATA_DIR: /app/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -37,6 +38,8 @@ services:
     volumes:
       - ./logs:/app/logs
       - ./plugins:/app/plugins
+      - ./data/sophos:/app/data
+      # 保留 fork 版本已有的媒体目录，避免升级时丢失历史图片/文件。
       - ./data/media:/app/data/media
     healthcheck:
       test:

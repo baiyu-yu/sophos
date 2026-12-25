@@ -1,18 +1,15 @@
-"""联网工具 — Tavily 搜索/提取 + 图片查看。"""
+"""联网工具：搜索 / 网页提取（按工具管理中选择的服务商）+ 图片查看。"""
 
 import logging
-import math
 from typing import Any
 
 import aiohttp
 
-from sophos import observability, runtime_config
+from sophos import observability, runtime_config, search_providers
 from sophos.tools.base import Tool
 
 logger = logging.getLogger(__name__)
 
-_TAVILY_SEARCH_URL = "https://api.tavily.com/search"
-_TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 _IMAGE_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 _URL_HINT = (
     "如果这张图片来自聊天上下文，请改用 image_code（上下文 [图片(编码): …] 里的编码，图片已存在本地）；"
@@ -20,35 +17,13 @@ _URL_HINT = (
 )
 
 
-async def _tavily_request(tool: str, url: str, payload: dict, context: dict) -> dict:
+def _scope(context: dict):
     values = {"conversation_id": context["conversation_id"]} if "conversation_id" in context else {}
-    with observability.scope(**values):
-        async with observability.tool_call(tool, provider="tavily") as call:
-            async with (
-                aiohttp.ClientSession() as session,
-                session.post(
-                    url, json={**payload, "include_usage": True}, timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp,
-            ):
-                if resp.status != 200:
-                    call.error = f"HTTP {resp.status}"
-                    return {"error": f"Tavily {tool} failed ({resp.status})"}
-                data = await resp.json()
-            credit_usage = (data.get("usage") or {}).get("credits")
-            if (
-                isinstance(credit_usage, (int, float)) and not isinstance(credit_usage, bool)
-                and math.isfinite(credit_usage) and credit_usage >= 0
-            ):
-                call.credits = float(credit_usage)
-            if data.get("failed_results"):
-                call.error = f"{len(data['failed_results'])} 个页面提取失败"
-            if data.get("error"):
-                call.error = "Tavily 返回错误"
-            return data
+    return observability.scope(**values)
 
 
 class WebSearchTool(Tool):
-    """Tavily 联网搜索。"""
+    """联网搜索。"""
 
     @property
     def group(self) -> str:
@@ -61,8 +36,8 @@ class WebSearchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "联网搜索。返回搜索结果列表和可选的 AI 摘要。"
-            "search_depth 可选 basic（快速）或 advanced（更详细，消耗更多额度）。"
+            "联网搜索。返回搜索结果列表，部分服务商附带摘要。"
+            "search_depth 可选 basic（快速）或 advanced（更详细，仅部分服务商支持，消耗更多额度）。"
         )
 
     @property
@@ -81,31 +56,19 @@ class WebSearchTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> Any:
-        api_key = runtime_config.get("tavily_api_key")
-        if not api_key:
-            return {"error": "tavily_api_key 未配置"}
-        payload = {
-            "api_key": api_key,
-            "query": params["query"],
-            "search_depth": params.get("search_depth", "basic"),
-            "max_results": runtime_config.get("tavily_max_results"),
-            "include_answer": runtime_config.get("tavily_include_answer"),
-        }
-        data = await _tavily_request(self.name, _TAVILY_SEARCH_URL, payload, context)
-        if data.get("error"):
-            return {"error": data["error"]}
-        results = [
-            {"title": r.get("title", ""), "url": r.get("url", ""), "content": r.get("content", "")}
-            for r in data.get("results", [])
-        ]
-        out: dict[str, Any] = {"results": results}
-        if data.get("answer"):
-            out["answer"] = data["answer"]
-        return out
+        provider = search_providers.resolve(self.name)
+        if provider is None:
+            return {"error": "未配置可用的搜索服务商"}
+        with _scope(context):
+            return await search_providers.search(
+                self.name, provider, params["query"],
+                max_results=runtime_config.get("web_search_max_results"),
+                depth=params.get("search_depth", "basic"),
+            )
 
 
 class WebFetchTool(Tool):
-    """Tavily 网页内容提取。"""
+    """网页内容提取。"""
 
     @property
     def group(self) -> str:
@@ -134,24 +97,15 @@ class WebFetchTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> Any:
-        api_key = runtime_config.get("tavily_api_key")
-        if not api_key:
-            return {"error": "tavily_api_key 未配置"}
-        urls = params["urls"][:5]
-        payload = {"api_key": api_key, "urls": urls}
-        data = await _tavily_request(self.name, _TAVILY_EXTRACT_URL, payload, context)
-        if data.get("error"):
-            return {"error": data["error"]}
-        results = [{"url": r.get("url", ""), "content": r.get("raw_content", "")} for r in data.get("results", [])]
-        failed = data.get("failed_results", [])
-        out: dict[str, Any] = {"results": results}
-        if failed:
-            out["failed"] = [{"url": f.get("url", ""), "error": f.get("error", "")} for f in failed]
-        return out
+        provider = search_providers.resolve(self.name)
+        if provider is None:
+            return {"error": "未配置可用的网页提取服务商"}
+        with _scope(context):
+            return await search_providers.fetch(self.name, provider, params["urls"][:5])
 
 
 class ViewImageTool(Tool):
-    """抓取网络图片并通过 VLM 描述。"""
+    """通过 VLM 查看本地 file_id 或网络图片。"""
 
     @property
     def group(self) -> str:
@@ -164,8 +118,9 @@ class ViewImageTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "查看图片并返回视觉描述。图片来自聊天上下文时，必须传 image_code"
-            "（上下文里的 [图片(编码): …] 中的编码，图片已经保存在本地）；"
+            "查看图片并返回视觉描述。支持传本地 file_id（如上下文 #f123、素材或草稿图）、"
+            "网络图片 URL 或聊天上下文的 image_code（[图片(编码): …]）；"
+            "传入 URL 时会同时登记为 file_id 返回供后续生图/保存复用。"
             "url 只用于你在网页或搜索结果里实际看到的图片链接，"
             "不要自己构造、拼接或猜测图片 URL。"
             "如果上下文里还没有编码（显示 [图片识别中]），等识别完成或直接依据已有描述回答，不要猜 URL。"
@@ -176,9 +131,10 @@ class ViewImageTool(Tool):
         return {
             "type": "object",
             "properties": {
+                "file_id": {"type": "integer", "description": "本地文件 ID（与 url / image_code 三选一）"},
                 "url": {
                     "type": "string",
-                    "description": "网页/搜索结果里的图片链接；聊天里的图片请改用 image_code，不要自己拼 URL",
+                    "description": "网页/搜索结果里的图片链接；聊天里的图片请改用 image_code/file_id，不要自己拼 URL",
                 },
                 "image_code": {
                     "type": "string",
@@ -191,9 +147,15 @@ class ViewImageTool(Tool):
         vision_provider = context.get("vision_provider")
         if not vision_provider:
             return {"error": "vision provider 未配置"}
+        from sophos.vision import compute_hash, describe_image, maybe_gif_to_grid
+
         code = ""
+        path: str | None = None
         url = str(params.get("url") or "").strip()
         image_code = str(params.get("image_code") or "").strip()
+        file_store = context.get("file_store")
+        file_id = params.get("file_id")
+        resolved_file_id: int | None = None
 
         if image_code:
             from sophos import media
@@ -205,49 +167,75 @@ class ViewImageTool(Tool):
                     "hint": "编码必须是上下文 [图片(编码): …] 里的那串十六进制；不要自己构造编码。",
                 }
             code, _path, data = found
+            path = str(_path)
             mime_type = media.mime_for_path(_path)
-        elif url:
+        elif file_id is not None:
+            if file_store is None:
+                return {"error": "文件存储未初始化，无法按 file_id 读取图片"}
             try:
-                async with (
-                    aiohttp.ClientSession() as session,
-                    session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp,
-                ):
-                    if resp.status != 200:
-                        return {"error": f"HTTP {resp.status}", "hint": _URL_HINT}
-                    ct = resp.content_type or ""
-                    if not ct.startswith("image/"):
-                        return {"error": f"非图片类型: {ct}", "hint": _URL_HINT}
-                    data = await resp.read()
-                    if len(data) > _IMAGE_MAX_BYTES:
-                        return {"error": "图片过大（>10MB）", "hint": _URL_HINT}
+                stored, data = await file_store.materialize(int(file_id))
             except Exception as e:
-                logger.warning("view_image 抓取失败 url=%s: %s", url, e)
-                return {"error": f"抓取失败: {e}", "hint": _URL_HINT}
-            mime_type = ct.split(";")[0].strip()
+                return {"error": f"读取图片失败: {e}"}
+            if stored.kind != "image":
+                return {"error": f"文件 #{stored.id} 不是图片（kind={stored.kind}）"}
+            mime_type = stored.mime_type
+            resolved_file_id = stored.id
+        elif url:
+            if file_store is not None:
+                try:
+                    stored, data = await file_store.download_with_bytes(
+                        url,
+                        kind="image",
+                        persist=False,
+                        max_bytes=_IMAGE_MAX_BYTES,
+                    )
+                except Exception as e:
+                    return {"error": f"抓取失败: {e}"}
+                mime_type = stored.mime_type
+                resolved_file_id = stored.id
+            else:
+                try:
+                    async with (
+                        aiohttp.ClientSession() as session,
+                        session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp,
+                    ):
+                        if resp.status != 200:
+                            return {"error": f"HTTP {resp.status}", "hint": _URL_HINT}
+                        ct = resp.content_type or ""
+                        if not ct.startswith("image/"):
+                            return {"error": f"非图片类型: {ct}", "hint": _URL_HINT}
+                        data = await resp.read()
+                        if len(data) > _IMAGE_MAX_BYTES:
+                            return {"error": "图片过大（>10MB）", "hint": _URL_HINT}
+                except Exception as e:
+                    logger.warning("view_image 抓取失败 url=%s: %s", url, e)
+                    return {"error": f"抓取失败: {e}", "hint": _URL_HINT}
+                mime_type = ct.split(";")[0].strip()
+                from sophos import media
+
+                try:
+                    hash_str = await compute_hash(data)
+                    if hash_str:
+                        saved = media.save_image_bytes(data, mime_type, code=hash_str)
+                        if saved:
+                            code = saved
+                            path = str(media.find_image(saved) or "")
+                except Exception as exc:  # 落盘失败不影响描述
+                    logger.warning("view_image 保存图片失败: %s", exc)
         else:
-            return {"error": "必须提供 url 或 image_code", "hint": "聊天里的图片请用 image_code。"}
-
-        from sophos import media
-        from sophos.vision import compute_hash, describe_image
-
-        path = None
-        if not image_code:
-            try:
-                hash_str = await compute_hash(data)
-                if hash_str:
-                    saved = media.save_image_bytes(data, mime_type, code=hash_str)
-                    if saved:
-                        code = saved
-                        path = str(media.find_image(saved) or "")
-            except Exception as exc:  # 落盘失败不影响描述
-                logger.warning("view_image 保存图片失败: %s", exc)
-
+            return {
+                "error": "必须提供 file_id、url 或 image_code",
+                "hint": "聊天里的图片请用 image_code 或 file_id。",
+            }
         try:
-            desc = await describe_image(vision_provider, data, mime_type)
+            vlm_data, vlm_mime = await maybe_gif_to_grid(data, mime_type)
+            desc = await describe_image(vision_provider, vlm_data, vlm_mime)
         except Exception as e:
             logger.warning("VLM describe_image failed: %s", e)
             return {"error": f"VLM 描述失败: {e}"}
         out: dict[str, Any] = {"description": desc}
+        if resolved_file_id is not None:
+            out["file_id"] = resolved_file_id
         if code:
             out["code"] = code
             if path:

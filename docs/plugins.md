@@ -417,14 +417,14 @@ WebUI 的「插件」页面会按 `default_config` 的值类型渲染配置表�
 ## 持久化与数据库迁移
 
 插件状态存放在 `plugins` 表（`name` 主键、`enabled`、`config`、`updated_at`）。
-本版本数据库 schema 版本为 **6**。从旧版本升级时先执行一次离线迁移：
+本版本数据库 schema 版本为 **13**。从旧版本升级时先执行一次离线迁移：
 
 ```bash
 # 宿主机（uv）
-uv run python -m sophos.migrate_plugins
+uv run python -m sophos.migrate_schema
 
 # Docker
-docker compose run --rm sophos python -m sophos.migrate_plugins
+docker compose run --rm sophos python -m sophos.migrate_schema
 ```
 
 未迁移直接启动会收到 `unsupported database schema version ...` 错误，属于预期行为。

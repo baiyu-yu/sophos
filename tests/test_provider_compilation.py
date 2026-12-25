@@ -6,13 +6,14 @@ from unittest.mock import AsyncMock, patch
 import aiohttp
 
 from sophos.llm.anthropic import AnthropicProvider
-from sophos.llm.gemini import GeminiProvider
+from sophos.llm.gemini import GeminiProvider, GeminiToolCallFormatError
 from sophos.llm.openai_compat import OpenAICompatProvider
 from sophos.llm.provider import CachePlan, OpenAIRequestPolicy, ProviderRequestOptions
 from sophos.llm.schema import (
     compile_openai_strict_schema,
     strip_boundary_nulls,
 )
+from sophos.tools.messaging import SendMessageTool
 
 TOOL = {
     "type": "function",
@@ -78,6 +79,16 @@ class ProviderCompilationTests(unittest.TestCase):
         self.assertFalse(function["parameters"]["additionalProperties"])
         self.assertEqual(payload["tool_choice"], "required")
         self.assertEqual(payload["prompt_cache_key"], "workflow:collector")
+
+    def test_openai_cache_retention_policy_is_compiled_when_configured(self) -> None:
+        provider = OpenAICompatProvider(
+            base_url="https://api.openai.com/v1",
+            api_key="test",
+            model="gpt-5",
+            request_policy=OpenAIRequestPolicy(cache_retention="24h"),
+        )
+        payload = provider._build_payload(self.messages, [TOOL], None, None, self.options)
+        self.assertEqual(payload["prompt_cache_retention"], "24h")
 
     def test_openai_policy_filters_unsupported_body_parameters(self) -> None:
         policy = OpenAIRequestPolicy(
@@ -270,12 +281,101 @@ class ProviderStreamingPolicyTests(unittest.IsolatedAsyncioTestCase):
             api_key="test",
             model="model",
         )
-        payload = provider._build_payload(self.messages, [TOOL], None, None, self.options)
+        messages = [
+            {"role": "system", "content": "stable"},
+            {"role": "user", "content": "msg-1"},
+            {"role": "user", "content": "msg-2"},
+            {"role": "user", "content": "<runtime_context>ephemeral</runtime_context>"},
+        ]
+        options = ProviderRequestOptions(
+            tool_choice="required",
+            cache=CachePlan(
+                key="workflow:collector:7",
+                preferred_ttl_seconds=3600,
+                message_checkpoints=(1, 2),
+            ),
+        )
+        payload = provider._build_payload(messages, [TOOL], None, None, options)
 
         self.assertTrue(payload["tools"][0]["strict"])
         self.assertFalse(payload["tools"][0]["input_schema"]["additionalProperties"])
         self.assertEqual(payload["tool_choice"], {"type": "any"})
-        self.assertEqual(payload["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+        self.assertNotIn("cache_control", payload)
+        expected_cc = {"type": "ephemeral", "ttl": "1h"}
+        self.assertEqual(payload["system"], [{"type": "text", "text": "stable", "cache_control": expected_cc}])
+        # Consecutive user messages coalesce into distinct blocks of a single user turn,
+        # preserving exact block boundaries before ephemeral tail blocks.
+        self.assertEqual(len(payload["messages"]), 1)
+        user_blocks = payload["messages"][0]["content"]
+        self.assertEqual(
+            user_blocks,
+            [
+                {"type": "text", "text": "msg-1", "cache_control": expected_cc},
+                {"type": "text", "text": "msg-2", "cache_control": expected_cc},
+                {"type": "text", "text": "<runtime_context>ephemeral</runtime_context>"},
+            ],
+        )
+
+    def test_gemini_coalesces_consecutive_same_role_text_turns(self) -> None:
+        provider = GeminiProvider(
+            base_url="https://generativelanguage.googleapis.com",
+            api_key="test",
+            model="model",
+        )
+        _, contents = provider._convert_messages(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "u1"},
+                {"role": "user", "content": "u2"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "assistant", "content": "a2"},
+                {"role": "user", "content": "<runtime_context>tail</runtime_context>"},
+            ]
+        )
+        self.assertEqual([c["role"] for c in contents], ["user", "model", "user"])
+        self.assertEqual(contents[0]["parts"], [{"text": "u1"}, {"text": "u2"}])
+        self.assertEqual(contents[1]["parts"], [{"text": "a1"}, {"text": "a2"}])
+        self.assertEqual(contents[2]["parts"], [{"text": "<runtime_context>tail</runtime_context>"}])
+
+    def test_gemini_keeps_user_text_separate_from_function_response_turn(self) -> None:
+        provider = GeminiProvider(
+            base_url="https://aiplatform.googleapis.com/v1/publishers/google",
+            api_key="test",
+            model="model",
+        )
+        _, contents = provider._convert_messages(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": '{"q":"a"}'},
+                            "thought_signature": "sig-1",
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "name": "lookup",
+                    "content": '{"ok":true}',
+                },
+                {"role": "user", "content": "[新消息] 1"},
+                {"role": "user", "content": "[新消息] 2"},
+            ]
+        )
+        self.assertEqual([c["role"] for c in contents], ["user", "model", "user", "user"])
+        self.assertEqual(
+            contents[2]["parts"],
+            [{"functionResponse": {"name": "lookup", "response": {"ok": True}}}],
+        )
+        self.assertEqual(
+            contents[3]["parts"],
+            [{"text": "[新消息] 1"}, {"text": "[新消息] 2"}],
+        )
 
     def test_gemini_uses_validated_or_any_function_calling(self) -> None:
         provider = GeminiProvider(
@@ -338,7 +438,7 @@ class ProviderStreamingPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("additionalProperties", parameters["properties"]["filters"])
         self.assertFalse(tool["function"]["parameters"]["additionalProperties"])
 
-    def test_gemini_flattens_unsigned_tool_turns_and_keeps_signed_calls(self) -> None:
+    def test_gemini_replays_imported_and_signed_calls_as_native_parts(self) -> None:
         provider = GeminiProvider(
             base_url="https://generativelanguage.googleapis.com",
             api_key="test",
@@ -418,9 +518,13 @@ class ProviderStreamingPolicyTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(contents[2]["parts"][0]["functionResponse"]["name"], "lookup")
-        self.assertEqual(contents[3]["parts"], [{"text": 'query_messages({"limit": 40})'}])
-        self.assertNotIn("functionCall", contents[3]["parts"][0])
-        self.assertEqual(contents[4]["parts"], [{"text": 'query_messages: {"messages":"log"}'}])
+        self.assertEqual(contents[3]["parts"], [{
+            "functionCall": {"name": "query_messages", "args": {"limit": 40}},
+            "thoughtSignature": "skip_thought_signature_validator",
+        }])
+        self.assertEqual(contents[4]["parts"], [{
+            "functionResponse": {"name": "query_messages", "response": {"messages": "log"}},
+        }])
         self.assertEqual(
             contents[5]["parts"],
             [
@@ -506,6 +610,56 @@ class GeminiRetryTests(unittest.IsolatedAsyncioTestCase):
         )
         provider._session = session
         return provider
+
+    async def _text_chat(self, text, *, required=True, native=False, stream=False, reason="STOP"):
+        parts = [{"text": text}]
+        if native:
+            parts.append({"functionCall": {"name": "send_message", "args": {"text": "native"}}})
+        data = {"candidates": [{"content": {"parts": parts}, "finishReason": reason}]}
+        reply = self.Response(200, data=data)
+        if stream:
+            chunks = [{"candidates": [{"content": {"parts": [{"text": text[:3]}]}}]},
+                      {"candidates": [{"content": {"parts": [{"text": text[3:]}]}, "finishReason": reason}]}]
+            reply.content = AsyncMock()
+            reply.content.readline.side_effect = [*(f"data: {json.dumps(c)}\n".encode() for c in chunks), b""]
+        provider = self._provider(self.Session([reply]))
+        provider._stream = stream
+        return await provider.chat(
+            [{"role": "user", "content": "hi"}], [SendMessageTool().to_function_schema()],
+            request_options=ProviderRequestOptions(tool_choice="required" if required else "auto"),
+        )
+
+    async def test_recovers_one_declared_call_with_reply_target(self):
+        for text, stream in [
+            ('send_message(reply_to_message_id=123, text="好 (OK)")', True),
+            ('send_message(reply_to_message_id=123) 好 (OK)', False),
+            ('send_message({"text":"好 (OK)", "reply_to_message_id":123})', False),
+        ]:
+            with self.subTest(text=text):
+                response = await self._text_chat(text, stream=stream)
+                self.assertEqual(response["finish_reason"], "tool_calls")
+                self.assertNotIn("content", response["message"])
+                call, = response["message"]["tool_calls"]
+                self.assertEqual(call["function"]["name"], "send_message")
+                self.assertEqual(json.loads(call["function"]["arguments"]),
+                                 {"reply_to_message_id": 123, "text": "好 (OK)"})
+
+    async def test_malformed_or_unavailable_text_call_fails_closed(self):
+        for text in ['例如 send_message(text="hi")', '```send_message(text="hi")```', 'recall_message(message_id=23)',
+                     'send_message(text=other())', 'send_message(text=3)', 'send_message()',
+                     'send_message(text="first"); send_message(text="second")']:
+            with self.subTest(text=text), self.assertRaises(GeminiToolCallFormatError):
+                await self._text_chat(text)
+        with self.assertRaises(GeminiToolCallFormatError):
+            await self._text_chat('send_message(reply_to_message_id=1) partial', stream=True, reason="MAX_TOKENS")
+
+    async def test_native_call_and_auto_text_take_precedence(self):
+        text = 'send_message(text="plain")'
+        response = await self._text_chat(text, native=True)
+        call, = response["message"]["tool_calls"]
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"text": "native"})
+        auto = await self._text_chat(text, required=False)
+        self.assertEqual(auto["message"], {"role": "assistant", "content": text})
 
     async def test_retries_transient_response_and_honors_retry_after(self) -> None:
         session = self.Session(

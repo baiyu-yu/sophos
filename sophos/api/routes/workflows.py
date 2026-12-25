@@ -30,18 +30,25 @@ STAGE_SETTINGS: dict[str, list[dict[str, Any]]] = {
         {"key": "vision_context_messages", "label": "参考聊天条数", "type": "int", "min": 0, "max": 50},
     ],
     "trigger": [
-        {"key": "random_trigger_percent", "label": "随机触发概率（%）", "type": "float", "min": 0, "max": 100},
-        {"key": "trigger_eval_max_tokens", "label": "最大输出 token", "type": "int", "min": 16, "max": 16384},
-        {"key": "trigger_eval_temperature", "label": "温度", "type": "float", "min": 0, "max": 2},
+        {"key": "trigger_chime_percent", "label": "感兴趣插话概率（%）", "type": "float", "min": 0, "max": 100},
+        {"key": "trigger_chime_decay", "label": "每次发言衰减折扣", "type": "float", "min": 0.05, "max": 1},
+        {"key": "trigger_cooldown_half_life", "label": "热度恢复半衰期（秒）", "type": "float", "min": 10, "max": 3600},
+        {"key": "random_trigger_percent", "label": "随机保底触发（%）", "type": "float", "min": 0, "max": 100},
+        {"key": "trigger_debounce_seconds", "label": "聚合静默窗口（秒）", "type": "float", "min": 0, "max": 30},
+        {"key": "trigger_debounce_max_wait", "label": "聚合最长等待（秒）", "type": "float", "min": 1, "max": 60},
+        {"key": "trigger_delay", "label": "直通触发延迟（秒）", "type": "float", "min": 0, "max": 30},
         {"key": "trigger_eval_context_limit", "label": "评估上下文条数", "type": "int", "min": 1, "max": 200},
         {"key": "trigger_eval_image_wait", "label": "等待图片识别（秒）", "type": "float", "min": 0, "max": 60},
+        {"key": "trigger_eval_max_tokens", "label": "最大输出 token", "type": "int", "min": 16, "max": 16384},
+        {"key": "trigger_eval_temperature", "label": "温度", "type": "float", "min": 0, "max": 2},
         {"key": "trigger_memory_limit", "label": "相关记忆条数（0 关闭）", "type": "int", "min": 0, "max": 10},
         {"key": "trigger_memory_min_score", "label": "记忆相似度阈值", "type": "float", "min": 0, "max": 1},
-        {"key": "trigger_delay", "label": "触发延迟（秒）", "type": "float", "min": 0, "max": 30},
-        {"key": "trigger_wait_timeout", "label": "等待续写超时（秒）", "type": "float", "min": 5, "max": 300},
         {"key": "trigger_qps", "label": "全局评估 QPS", "type": "float", "min": 0.01, "max": 10},
         {"key": "trigger_bucket_capacity", "label": "回复令牌桶容量", "type": "int", "min": 1, "max": 100},
         {"key": "trigger_bucket_refill", "label": "令牌恢复间隔（秒）", "type": "float", "min": 0.1, "max": 3600},
+    ],
+    "executor": [
+        {"key": "executor_max_tokens", "label": "最大输出 token", "type": "int", "min": 1024, "max": 65536},
     ],
     "run": [
         {"key": "llm_max_tool_rounds", "label": "默认每节点工具轮数", "type": "int", "min": 1, "max": 200},
@@ -49,10 +56,11 @@ STAGE_SETTINGS: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
-STAGE_SLOTS = {"vision": "vision", "trigger": "trigger"}
+STAGE_SLOTS = {"vision": "vision", "trigger": "trigger", "executor": "executor"}
 STAGE_PROMPTS = {
     "vision": ["vision.describe", "vision.refine"],
-    "trigger": ["trigger.persona", "trigger.eval_format", "trigger.waiting_format"],
+    "trigger": ["trigger.persona", "trigger.eval_format"],
+    "executor": ["persona.executor"],
 }
 
 
@@ -72,7 +80,7 @@ async def _settings_payload(pool) -> dict[str, list[dict[str, Any]]]:
 def _slots_payload(provider_mgr: ProviderManager) -> dict[str, dict[str, str]]:
     info = provider_mgr.current_info()
     slots = {}
-    for slot in ("default", "collector", "vision", "trigger"):
+    for slot in ("default", "collector", "executor", "vision", "trigger"):
         prefix = "" if slot == "default" else f"{slot}_"
         slots[slot] = {
             "alias": info.get(f"{prefix}alias", ""),
@@ -177,6 +185,7 @@ async def put_slot(request: web.Request) -> web.Response:
     switch = {
         "default": provider_mgr.switch,
         "collector": provider_mgr.switch_collector,
+        "executor": provider_mgr.switch_executor,
         "vision": provider_mgr.switch_vision,
         "trigger": provider_mgr.switch_trigger,
     }.get(slot)
@@ -185,6 +194,17 @@ async def put_slot(request: web.Request) -> web.Response:
     message = await switch(alias, model, api_type=api_type)
     if not message.startswith("已切换"):
         raise web.HTTPBadRequest(reason=message)
+    return web.json_response({"message": message, "slots": _slots_payload(provider_mgr)})
+
+
+@routes.delete("/api/workflows/slots/{slot}")
+async def delete_slot(request: web.Request) -> web.Response:
+    """Clear an optional slot binding (e.g. executor -> fallback to default)."""
+    provider_mgr: ProviderManager = request.app["provider_mgr"]
+    slot = request.match_info["slot"]
+    if slot != "executor":
+        raise web.HTTPBadRequest(reason=f"模型槽 {slot} 不支持清除回退")
+    message = await provider_mgr.clear_executor()
     return web.json_response({"message": message, "slots": _slots_payload(provider_mgr)})
 
 

@@ -25,9 +25,7 @@ class Settings(BaseSettings):
     onebot_ws_token: str = ""
 
     # ── Bot 身份 ──────────────────────────────────────────
-    # Bot 登录的 QQ 号，用于触发判断等场景
-    bot_id: int = 0
-    # Bot 的昵称，用于触发判断（如被 @ 或被提及时识别自身）
+    # 登录账号由协议端 get_login_info 提供。Bot 的昵称，用于触发判断（如被 @ 或被提及时识别自身）
     bot_nickname: str = ""
 
     # ── 消息上下文 ────────────────────────────────────────
@@ -76,10 +74,9 @@ class Settings(BaseSettings):
 
     # ── 跨 Context ─────────────────────────────────────────
     # 跨 context 背景注入模式：
-    #   "system"  — 最近一条 cross_context 背景追加到 system prompt
     #   "inline"  — 每条带 background 的消息都附带背景信息
     #   "off"     — 不注入
-    cross_context_mode: str = "system"
+    cross_context_mode: str = "inline"
 
     # ── Vision（首次启动 seed 用，之后以 DB 为准）────────────
     # 以下 6 项仅在 DB 无 'vision' slot 时用于 seed，
@@ -118,6 +115,21 @@ class Settings(BaseSettings):
     vision_epsilon_decay: float = 0.7
     # imagehash average_hash 的 hash_size 参数
     vision_hash_size: int = 15
+
+    # ── 本地文件存储 ──────────────────────────────────────
+    # 容器内通过 DATA_DIR=/app/data 指向挂载卷，本地开发默认 ./data/sophos
+    data_dir: str = "./data/sophos"
+    # 群/私聊非图片文件发送中转目录（与协议端共享，发完即清）
+    handoff_dir: str = "./data/handoff"
+    # 单文件下载体积上限（字节）
+    file_max_image_bytes: int = 20 * 1024 * 1024
+    file_max_bytes: int = 100 * 1024 * 1024
+    # 根分区剩余空间低于该值时拒绝新写入，保护同分区数据库
+    storage_min_free_bytes: int = 3 * 1024 * 1024 * 1024
+
+    # ── 可控沙箱（sandbox-runner 内网服务）──────────────────
+    sandbox_runner_url: str = ""
+    sandbox_runner_token: str = ""
 
     # ── 日志 ──────────────────────────────────────────────
     # 日志文件最大字节数（超过后轮转），默认 20MB

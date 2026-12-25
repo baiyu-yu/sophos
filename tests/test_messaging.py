@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
@@ -8,15 +9,18 @@ from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.onebot_adapter import OneBot11Adapter
 from sophos.platform import (
+    AdapterSendRequest,
     AdapterSendResult,
     Capability,
     ConversationKind,
     ConversationRef,
     IdentityRef,
+    MemberRole,
     MessageEvent,
     SendMessageRequest,
     SentMessage,
 )
+from sophos.tools.conversation_admin import CONVERSATION_ADMIN_TOOLS, SetMemberNicknameTool, serialize_member
 from sophos.tools.messaging import SendMessageTool
 from sophos.tools.registry import ToolRegistry
 
@@ -97,11 +101,12 @@ class MessageStoreTests(unittest.IsolatedAsyncioTestCase):
         pool = AsyncMock()
         store = MessageStore(pool)
 
-        await store.update_plain_text(88, "expanded")
+        await store.update_plain_text(88, "expanded", ("card preview",))
 
         self.assertIn("WHERE id = $1", pool.execute.await_args.args[0])
         self.assertNotIn("external_message_id", pool.execute.await_args.args[0])
-        self.assertEqual(pool.execute.await_args.args[1:], (88, "expanded"))
+        self.assertEqual(pool.execute.await_args.args[1:3], (88, "expanded"))
+        self.assertEqual(json.loads(pool.execute.await_args.args[3]), {"rich_previews": ["card preview"]})
 
     async def test_clear_context_filters_assistant_and_conversation(self) -> None:
         pool = AsyncMock()
@@ -138,9 +143,7 @@ class MessageStoreTests(unittest.IsolatedAsyncioTestCase):
 
 
 class _FakeAdapter:
-    capabilities = frozenset(
-        {Capability.MESSAGE_SEND, Capability.MESSAGE_REPLY, Capability.MESSAGE_RECALL}
-    )
+    capabilities = frozenset({Capability.MESSAGE_SEND, Capability.MESSAGE_REPLY, Capability.MESSAGE_RECALL})
 
     def __init__(self, marker: str = "a") -> None:
         self.binding_id = 11
@@ -322,10 +325,8 @@ class MessageServiceTests(unittest.IsolatedAsyncioTestCase):
         router.register(adapter)
         service = MessageService(store, platform_store, router)
 
-        with self.assertRaisesRegex(ValueError, "another adapter binding"):
-            await service.send_message(
-                SendMessageRequest(conversation_id=20, text="reply", reply_to_message_id=1)
-            )
+        with self.assertRaisesRegex(ValueError, "previous protocol endpoint"):
+            await service.send_message(SendMessageRequest(conversation_id=20, text="reply", reply_to_message_id=1))
 
         adapter.send_message.assert_not_awaited()
 
@@ -478,6 +479,7 @@ class OneBotAdapterTests(unittest.IsolatedAsyncioTestCase):
             account_id=10,
             kind=ConversationKind.DIRECT,
             external_conversation_id="100",
+            parent_conversation_id=None,
             display_name="",
         )
 
@@ -492,6 +494,160 @@ class OneBotAdapterTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         self.assertIsNone(unresolved)
+
+
+class OneBotImplementationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_binding_is_named_after_implementation(self) -> None:
+        platform_store = AsyncMock()
+        platform_store.resolve_identity.return_value = _identity(32, 42, "200")
+        platform_store.ensure_account_binding.return_value = (10, 12)
+
+        adapter = await OneBot11Adapter.create(
+            api=AsyncMock(), platform_store=platform_store, self_external_id="200", implementation="SnowLuma"
+        )
+
+        self.assertEqual(adapter.binding_id, 12)
+        kwargs = platform_store.ensure_account_binding.await_args.kwargs
+        self.assertEqual((kwargs["adapter_kind"], kwargs["binding_name"]), ("onebot11", "SnowLuma"))
+
+    async def test_group_temp_session_is_scoped_under_source_group(self) -> None:
+        platform_store = AsyncMock()
+        platform_store.resolve_identity.return_value = _identity(31, 41, "100")
+        group = _conversation(20, "300")
+        temp = ConversationRef(
+            conversation_id=22,
+            account_id=10,
+            kind=ConversationKind.DIRECT,
+            external_conversation_id="100",
+            parent_conversation_id=20,
+        )
+        platform_store.resolve_conversation.side_effect = [group, temp]
+        platform_store.get_conversation.return_value = group
+        api = AsyncMock()
+        api.call.return_value = {"message_id": 1}
+        adapter = OneBot11Adapter(
+            api=api, platform_store=platform_store, binding_id=11, account_id=10, self_identity=_identity(32, 42, "200")
+        )
+
+        message = await adapter.normalize_event(
+            {
+                "post_type": "message",
+                "message_type": "private",
+                "sub_type": "group",
+                "message_id": 7,
+                "user_id": 100,
+                "sender": {"user_id": 100, "nickname": "stranger", "group_id": 300},
+                "message": [{"type": "text", "data": {"text": "hi"}}],
+            }
+        )
+        await adapter.send_message(AdapterSendRequest(conversation=temp, segments=[]))
+
+        assert message is not None
+        self.assertEqual(message.conversation.parent_conversation_id, 20)
+        self.assertEqual(platform_store.resolve_conversation.await_args_list[1].kwargs["parent_conversation_id"], 20)
+        self.assertEqual(
+            api.call.await_args.args,
+            ("send_msg", {"message": [], "message_type": "private", "user_id": 100, "group_id": 300}),
+        )
+
+
+class ConversationAdminTests(unittest.IsolatedAsyncioTestCase):
+    def _adapter(self) -> tuple[OneBot11Adapter, AsyncMock, AsyncMock]:
+        api = AsyncMock()
+        platform_store = AsyncMock()
+        platform_store.get_identity_for_account.return_value = _identity(31, 41, "100")
+        adapter = OneBot11Adapter(
+            api=api,
+            platform_store=platform_store,
+            binding_id=11,
+            account_id=10,
+            self_identity=_identity(32, 42, "200"),
+        )
+        return adapter, api, platform_store
+
+    async def test_onebot_maps_admin_calls_with_external_ids(self) -> None:
+        adapter, api, _ = self._adapter()
+        conversation = _conversation()
+
+        await adapter.set_member_nickname(conversation, 41, "新名片")
+        await adapter.set_member_role(conversation, 41, MemberRole.ADMIN)
+        await adapter.rename_conversation(conversation, "新群名")
+        await adapter.mute_member(conversation, 41, duration_seconds=0)
+
+        self.assertEqual(
+            [call.args for call in api.call.await_args_list],
+            [
+                ("set_group_card", {"group_id": 300, "user_id": 100, "card": "新名片"}),
+                ("set_group_admin", {"group_id": 300, "user_id": 100, "enable": True}),
+                ("set_group_name", {"group_id": 300, "group_name": "新群名"}),
+                ("set_group_ban", {"group_id": 300, "user_id": 100, "duration": 0}),
+            ],
+        )
+
+    async def test_onebot_rejects_admin_calls_outside_groups(self) -> None:
+        adapter, api, _ = self._adapter()
+        direct = ConversationRef(
+            conversation_id=21, account_id=10, kind=ConversationKind.DIRECT, external_conversation_id="100"
+        )
+
+        with self.assertRaisesRegex(ValueError, "群聊"):
+            await adapter.rename_conversation(direct, "x")
+        api.call.assert_not_awaited()
+
+    async def test_member_info_is_normalized(self) -> None:
+        adapter, api, platform_store = self._adapter()
+        platform_store.resolve_identity.return_value = _identity(31, 41, "100")
+        api.call.return_value = {
+            "user_id": 100,
+            "nickname": "nick",
+            "card": "card",
+            "role": "admin",
+            "title": "头衔",
+            "join_time": 1_700_000_000,
+            "shut_up_timestamp": 0,
+        }
+
+        member = await adapter.get_member_info(_conversation(), 41)
+
+        self.assertEqual(member.user_id, 41)
+        self.assertEqual(member.display_name, "card")
+        self.assertEqual(member.role, MemberRole.ADMIN)
+        self.assertEqual(member.title, "头衔")
+        self.assertIsNone(member.muted_until)
+        self.assertEqual(serialize_member(member)["role"], "admin")
+
+    async def test_tools_split_by_category_and_capability(self) -> None:
+        registry = ToolRegistry()
+        for tool in CONVERSATION_ADMIN_TOOLS:
+            registry.register(tool)
+        all_caps = {capability.value for capability in OneBot11Adapter.capabilities}
+
+        inputs = {s["function"]["name"] for s in registry.get_function_schemas(category="input", capabilities=all_caps)}
+        outputs = {
+            s["function"]["name"] for s in registry.get_function_schemas(category="output", capabilities=all_caps)
+        }
+        limited = registry.get_function_schemas(capabilities={Capability.MEMBER_NICKNAME.value})
+
+        self.assertEqual(inputs, {"list_conversation_members", "get_conversation_member", "get_conversation_info"})
+        self.assertIn("set_member_nickname", outputs)
+        self.assertIn("rename_conversation", outputs)
+        self.assertEqual(len(inputs | outputs), len(CONVERSATION_ADMIN_TOOLS))
+        self.assertEqual([s["function"]["name"] for s in limited], ["set_member_nickname"])
+
+    async def test_nickname_tool_routes_through_adapter(self) -> None:
+        adapter = AsyncMock()
+        router = AsyncMock()
+        router.for_account = lambda account_id, capability: adapter
+        service = AsyncMock()
+        service.router = router
+        service.platform_store.get_conversation.return_value = _conversation()
+
+        result = await SetMemberNicknameTool().execute(
+            {"user_id": 41, "nickname": "喵"}, {"message_service": service, "conversation_id": 20}
+        )
+
+        adapter.set_member_nickname.assert_awaited_once_with(_conversation(), 41, "喵")
+        self.assertEqual(result["status"], "ok")
 
 
 if __name__ == "__main__":

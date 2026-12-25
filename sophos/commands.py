@@ -6,14 +6,14 @@
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 
 from sophos import permission, runtime_config, trigger
 from sophos.llm.provider_manager import ProviderManager
 from sophos.messaging import MessageService
-from sophos.platform import Capability, ConversationKind, SendMessageRequest
+from sophos.platform import Capability, ConversationAdmin, ConversationKind, MemberRole, SendMessageRequest
 
 logger = logging.getLogger(__name__)
 
@@ -286,9 +286,13 @@ async def handle_llm_command(
 
     elif sub == "image":
         from sophos.tools.image_gen import (
+            add_image_slot,
             bind_image_model,
             format_image_binding,
             load_image_config,
+            remove_image_slot,
+            set_default_image_slot,
+            set_image_slot_description,
             set_image_timeout,
             unbind_image_model,
         )
@@ -307,6 +311,39 @@ async def handle_llm_command(
                     alias,
                     model,
                     api_type=api_type,
+                )
+        elif image_sub == "add":
+            if len(parts) < 5 or "/" not in parts[4]:
+                reply = "用法: .llm image add <slot> <alias>/<model> [--type openai|gemini]"
+            else:
+                slot_name = parts[3]
+                alias, _, model = parts[4].partition("/")
+                api_type = _extract_type_flag(parts[5:])
+                reply = await add_image_slot(
+                    provider_mgr._pool,
+                    slot_name,
+                    alias,
+                    model,
+                    api_type=api_type,
+                )
+        elif image_sub == "remove":
+            if len(parts) < 4:
+                reply = "用法: .llm image remove <slot>"
+            else:
+                reply = await remove_image_slot(provider_mgr._pool, parts[3])
+        elif image_sub == "default":
+            if len(parts) < 4:
+                reply = "用法: .llm image default <slot>"
+            else:
+                reply = await set_default_image_slot(provider_mgr._pool, parts[3])
+        elif image_sub == "desc":
+            if len(parts) < 5:
+                reply = "用法: .llm image desc <slot> <能力差异说明>"
+            else:
+                reply = await set_image_slot_description(
+                    provider_mgr._pool,
+                    parts[3],
+                    " ".join(parts[4:]),
                 )
         elif image_sub == "off":
             reply = await unbind_image_model(provider_mgr._pool)
@@ -327,10 +364,14 @@ async def handle_llm_command(
         else:
             reply = (
                 "用法:\n"
-                "  .llm image              — 当前图像生成绑定\n"
-                "  .llm image switch <alias>/<model> [--type openai|gemini]\n"
+                "  .llm image                                      — 查看所有生图槽位\n"
+                "  .llm image switch <alias>/<model> [--type ...]  — 替换默认槽位\n"
+                "  .llm image add <slot> <alias>/<model> [--type ...] — 添加/更新命名槽位\n"
+                "  .llm image remove <slot>                        — 删除槽位\n"
+                "  .llm image default <slot>                       — 设置默认槽位\n"
+                "  .llm image desc <slot> <说明>                   — 设置槽位能力描述\n"
                 "  .llm image timeout [秒]\n"
-                "  .llm image off          — 解除绑定"
+                "  .llm image off                                  — 清空并禁用"
             )
 
     elif sub == "extra_body":
@@ -398,18 +439,22 @@ async def handle_trigger_command(
         else:
             llm_line = "  LLM 触发: 未配置"
         delay = runtime_config.get("trigger_delay")
+        debounce = runtime_config.get("trigger_debounce_seconds")
+        debounce_max = runtime_config.get("trigger_debounce_max_wait")
+        chime_pct = runtime_config.get("trigger_chime_percent")
+        chime_decay = runtime_config.get("trigger_chime_decay")
+        half_life = runtime_config.get("trigger_cooldown_half_life")
         qps = runtime_config.get("trigger_qps")
-        wait_timeout = runtime_config.get("trigger_wait_timeout")
         bucket_cap = runtime_config.get("trigger_bucket_capacity")
         bucket_refill = runtime_config.get("trigger_bucket_refill")
         reply = (
             f"触发配置:\n"
-            f"  基础概率: {cfg.base_rate}\n"
+            f"  基础随机概率: {cfg.base_rate}\n"
             f"  @必回: {'开' if cfg.at_always else '关'}\n"
             f"  关键词 ({len(cfg.keywords)}):\n" + ("\n".join(kw_lines) if kw_lines else "    (无)") + f"\n{llm_line}\n"
             f"  触发正则: {len(runtime_config.get('trigger_regexes') or [])} 条（.trigger regex 管理）\n"
-            f"  延迟: {delay}s | QPS: {qps} | 等待超时: {wait_timeout}s\n"
-            f"  配额桶: {bucket_cap}/{bucket_refill}s"
+            f"  感兴趣插话: {chime_pct}% | 发言衰减: ×{chime_decay} | 半衰期: {half_life}s\n"
+            f"  延迟: {delay}s | 聚合窗口: {debounce}s (最长 {debounce_max}s) | QPS: {qps} | 配额桶: {bucket_cap}/{bucket_refill}s"
         )
 
     elif sub == "rate":
@@ -885,7 +930,7 @@ _VALIDATORS: dict[str, tuple[Any, str]] = {
     "max_context_messages": (lambda v: v > 0, "必须 > 0"),
     "recent_global_limit": (lambda v: v >= 0, "必须 >= 0"),
     "recent_global_min_self": (lambda v: v >= 0, "必须 >= 0"),
-    "cross_context_mode": (lambda v: v in ("system", "inline", "off"), "可选值: system / inline / off"),
+    "cross_context_mode": (lambda v: v in ("inline", "off"), "可选值: inline / off"),
     "llm_user_schema": (lambda v: "{{message}}" in v, "必须包含 {{message}} 占位符"),
     "llm_bot_schema": (lambda v: "{{message}}" in v, "必须包含 {{message}} 占位符"),
     "forward_head_count": (lambda v: v >= 1, "必须 >= 1"),
@@ -893,8 +938,12 @@ _VALIDATORS: dict[str, tuple[Any, str]] = {
     "forward_max_depth": (lambda v: v >= 1, "必须 >= 1"),
     "reply_max_length": (lambda v: v > 0, "必须 > 0"),
     "trigger_delay": (lambda v: 0 <= v <= 30, "范围 0~30"),
+    "trigger_debounce_seconds": (lambda v: 0 <= v <= 30, "范围 0~30"),
+    "trigger_debounce_max_wait": (lambda v: 1 <= v <= 60, "范围 1~60"),
+    "trigger_chime_percent": (lambda v: 0 <= v <= 100, "范围 0~100"),
+    "trigger_chime_decay": (lambda v: 0.05 <= v <= 1, "范围 0.05~1"),
+    "trigger_cooldown_half_life": (lambda v: 10 <= v <= 3600, "范围 10~3600"),
     "trigger_qps": (lambda v: 0.01 <= v <= 10, "范围 0.01~10"),
-    "trigger_wait_timeout": (lambda v: 5 <= v <= 300, "范围 5~300"),
     "trigger_eval_context_limit": (lambda v: v > 0, "必须 > 0"),
     "trigger_eval_max_tokens": (lambda v: v > 0, "必须 > 0"),
     "trigger_eval_temperature": (lambda v: 0 <= v <= 2, "范围 0~2"),
@@ -903,7 +952,7 @@ _VALIDATORS: dict[str, tuple[Any, str]] = {
     "trigger_memory_min_score": (lambda v: 0 <= v <= 1, "范围 0~1"),
     "trigger_bucket_capacity": (lambda v: v > 0, "必须 > 0"),
     "trigger_bucket_refill": (lambda v: v > 0, "必须 > 0"),
-    "tavily_max_results": (lambda v: 1 <= v <= 20, "范围 1~20"),
+    "web_search_max_results": (lambda v: 1 <= v <= 20, "范围 1~20"),
     "cleanup_messages_max_bytes": (lambda v: v > 0, "必须 > 0"),
     "cleanup_memories_max_bytes": (lambda v: v > 0, "必须 > 0"),
     "cleanup_interval_seconds": (lambda v: v > 0, "必须 > 0"),
@@ -964,6 +1013,7 @@ _ALL_PERMS: frozenset[str] = frozenset(
         "cmd.memory",
         "cmd.prompt",
         "delegate",
+        "sandbox.exec",
     }
 )
 
@@ -978,6 +1028,8 @@ _PERM_ALIASES: dict[str, str] = {
     "memory": "cmd.memory",
     "prompt": "cmd.prompt",
     "delegate": "delegate",
+    "sandbox": "sandbox.exec",
+    "sandbox.exec": "sandbox.exec",
 }
 
 
@@ -992,14 +1044,14 @@ async def _resolve_targets(
         conversation = await context.message_service.platform_store.get_conversation(context.conversation_id)
         if conversation is None or conversation.kind == ConversationKind.DIRECT:
             return f"{target} 仅限非私聊会话使用"
-        adapter = context.message_service.router.for_account(conversation.account_id, Capability.MEMBER_LIST)
-        list_members = getattr(adapter, "list_conversation_members", None)
-        if list_members is None:
-            return "当前平台不支持成员目录"
-        members = await list_members(conversation)
+        adapter = cast(
+            ConversationAdmin,
+            context.message_service.router.for_account(conversation.account_id, Capability.MEMBER_LIST),
+        )
+        members = await adapter.list_conversation_members(conversation)
         if target == "admins":
-            members = [member for member in members if member.get("role") in {"owner", "admin"}]
-        return [int(member["user_id"]) for member in members]
+            members = [member for member in members if member.role in {MemberRole.OWNER, MemberRole.ADMIN}]
+        return [member.user_id for member in members]
 
     # 逗号分隔的内部用户 ID
     ids: list[int] = []

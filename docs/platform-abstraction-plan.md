@@ -76,13 +76,13 @@ Master（主人）用户：
 通用工具不按平台命名，而按语义和能力声明：
 
 - 消息：`send_message`、`recall_message`、`query_messages`。
-- 目录：`get_user`、`get_conversation`、`list_conversation_members`。
-- 管理：`moderate_member`。
+- 目录：`get_user`、`get_conversation`、`get_conversation_info`、`list_conversation_members`、`get_conversation_member`。
+- 管理：`kick_member`、`mute_member`、`set_member_nickname`、`set_member_title`、`set_member_role`、`rename_conversation`、`set_conversation_mute_all`、`post_announcement`、`set_message_pinned`、`leave_conversation`。读工具为 `input`（collector 可见），写工具为 `output`（actor 可见）。
 - 记忆和平台无关的输入工具保持独立。
 
 工具参数只接受内部 `message_id`、`conversation_id` 和 `user_id`。工具注册同时检查：
 
-1. adapter 的 capability，例如 `message.send`、`message.reply`、`message.mention`、`message.attachment`、`member.list`、`member.moderate`；
+1. adapter 的 capability，例如 `message.send`、`message.reply`、`message.mention`、`message.attachment`、`member.list`、`member.kick`、`member.nickname`、`conversation.rename`。每个管理工具只依赖一个 capability，对应 `ConversationAdmin` 协议中的一个方法，adapter 只需实现自己声明的那部分；
 2. 工具允许的 `conversation_kinds`；
 3. Sophos 权限系统的 scope 与用户授权。
 
@@ -92,7 +92,7 @@ Master（主人）用户：
 
 新增 adapter 必须实现以下流程：
 
-1. 确保平台账号和 binding，声明稳定且不冲突的 `external_id_namespace`。
+1. 确保平台账号和 binding。binding 由 `(account_id, adapter_kind, name)` 唯一确定，`name` 必须标识外部消息 ID 的签发方：OneBot 11 使用协议端 `get_version_info.app_name`（如 NapCat、SnowLuma），因为各实现的 message_id 算法不同。更换协议端会得到新 binding：用户、会话和历史内容按 account 保留，旧消息不能再被引用、撤回或置顶。
 2. 将入站身份、会话、消息、mention、reply 和附件标准化为平台中立模型。
 3. 将内部发送请求转换为平台调用，并返回外部消息 ID。
 4. 根据实际支持情况声明 capability，不声明无法稳定实现的能力。

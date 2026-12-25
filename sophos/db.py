@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 13
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -134,13 +134,11 @@ CREATE TABLE adapter_bindings (
     account_id            BIGINT          NOT NULL REFERENCES platform_accounts(id) ON DELETE RESTRICT,
     adapter_kind          VARCHAR(32)     NOT NULL,
     name                  TEXT            NOT NULL,
-    external_id_namespace TEXT            NOT NULL,
     enabled               BOOLEAN         NOT NULL DEFAULT TRUE,
     metadata              JSONB           NOT NULL DEFAULT '{}'::jsonb,
     created_at            TIMESTAMPTZ     NOT NULL DEFAULT now(),
     updated_at            TIMESTAMPTZ     NOT NULL DEFAULT now(),
-    UNIQUE (account_id, name),
-    UNIQUE (external_id_namespace)
+    UNIQUE (account_id, adapter_kind, name)
 );
 """
 
@@ -183,16 +181,205 @@ CREATE TABLE messages (
 );
 """
 
+_CREATE_FILES_TABLE = """\
+CREATE TABLE files (
+    id              BIGSERIAL       PRIMARY KEY,
+    sha256          BYTEA           NOT NULL UNIQUE CHECK (length(sha256) = 32),
+    md5             BYTEA           NOT NULL CHECK (length(md5) = 16),
+    size_bytes      BIGINT          NOT NULL CHECK (size_bytes >= 0),
+    kind            TEXT            NOT NULL CHECK (kind IN ('image', 'file')),
+    mime_type       TEXT            NOT NULL,
+    width           INTEGER,
+    height          INTEGER,
+    frame_count     INTEGER,
+    has_alpha       BOOLEAN,
+    phash           TEXT,
+    stored          BOOLEAN         NOT NULL DEFAULT false,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    last_used_at    TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
 _CREATE_ATTACHMENTS_TABLE = """\
 CREATE TABLE attachments (
     id              BIGSERIAL       PRIMARY KEY,
     message_id      BIGINT          NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    segment_index   INTEGER,
     kind            VARCHAR(32)     NOT NULL,
     mime_type       TEXT,
+    filename        TEXT,
     source_url      TEXT,
-    storage_ref     TEXT,
+    file_id         BIGINT          REFERENCES files(id) ON DELETE RESTRICT,
     metadata        JSONB           NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_IMAGE_ASSETS_TABLE = """\
+CREATE TABLE image_assets (
+    id              BIGSERIAL       PRIMARY KEY,
+    slug            TEXT            NOT NULL UNIQUE,
+    kind            TEXT            NOT NULL
+        CHECK (kind IN ('persona', 'subject', 'style', 'mask', 'other')),
+    title           TEXT            NOT NULL DEFAULT '',
+    description     TEXT            NOT NULL DEFAULT '',
+    file_id         BIGINT          NOT NULL REFERENCES files(id) ON DELETE RESTRICT,
+    scope_type      VARCHAR(16)     NOT NULL DEFAULT 'global'
+        CHECK (scope_type IN ('global', 'conversation')),
+    scope_id        BIGINT          NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_AVATARS_TABLE = """\
+CREATE TABLE avatars (
+    id              BIGSERIAL       PRIMARY KEY,
+    subject_type    TEXT            NOT NULL CHECK (subject_type IN ('identity', 'conversation')),
+    subject_id      BIGINT          NOT NULL,
+    sha256          BYTEA           NOT NULL CHECK (length(sha256) = 32),
+    file_id         BIGINT          REFERENCES files(id) ON DELETE RESTRICT,
+    description     TEXT,
+    etag            TEXT,
+    last_modified   TEXT,
+    first_seen_at   TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    last_checked_at TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    is_current      BOOLEAN         NOT NULL DEFAULT true
+);
+"""
+
+_CREATE_STICKERS_TABLE = """\
+CREATE TABLE stickers (
+    id              BIGSERIAL       PRIMARY KEY,
+    file_id         BIGINT          REFERENCES files(id) ON DELETE RESTRICT,
+    phash           TEXT            NOT NULL,
+    animated        BOOLEAN         NOT NULL DEFAULT false,
+    width           INTEGER,
+    height          INTEGER,
+    status          TEXT            NOT NULL CHECK (status IN ('candidate', 'active', 'deleted', 'blocked')),
+    source          TEXT            NOT NULL CHECK (source IN ('auto', 'model', 'generated', 'webui')),
+    scope_type      VARCHAR(16)     NOT NULL DEFAULT 'global'
+        CHECK (scope_type IN ('global', 'conversation')),
+    scope_id        BIGINT          NOT NULL DEFAULT 0,
+    usage           TEXT            NOT NULL DEFAULT '',
+    image_text      TEXT            NOT NULL DEFAULT '',
+    description     TEXT            NOT NULL DEFAULT '',
+    aliases         TEXT[]          NOT NULL DEFAULT '{}',
+    embedding       vector,
+    send_count      INTEGER         NOT NULL DEFAULT 0,
+    last_sent_at    TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    deleted_at      TIMESTAMPTZ
+);
+"""
+
+_CREATE_STICKER_VARIANTS_TABLE = """\
+CREATE TABLE sticker_variants (
+    sha256          BYTEA           PRIMARY KEY CHECK (length(sha256) = 32),
+    md5             BYTEA           NOT NULL CHECK (length(md5) = 16),
+    sticker_id      BIGINT          NOT NULL REFERENCES stickers(id) ON DELETE CASCADE,
+    phash           TEXT            NOT NULL,
+    width           INTEGER,
+    height          INTEGER,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_STICKER_SIGHTINGS_TABLE = """\
+CREATE TABLE sticker_sightings (
+    id                 BIGSERIAL    PRIMARY KEY,
+    sticker_id         BIGINT       NOT NULL REFERENCES stickers(id) ON DELETE CASCADE,
+    conversation_id    BIGINT       NOT NULL,
+    sender_identity_id BIGINT,
+    message_id         BIGINT,
+    seen_at            TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_SANDBOX_WORKSPACES_TABLE = """\
+CREATE TABLE sandbox_workspaces (
+    id              BIGSERIAL   PRIMARY KEY,
+    conversation_id BIGINT      NOT NULL UNIQUE REFERENCES conversations(id) ON DELETE CASCADE,
+    container_id    TEXT,
+    status          TEXT        NOT NULL DEFAULT 'stopped'
+        CHECK (status IN ('running', 'stopped', 'resetting')),
+    network_mode    TEXT        NOT NULL DEFAULT 'egress'
+        CHECK (network_mode IN ('egress', 'none')),
+    pinned          BOOLEAN     NOT NULL DEFAULT false,
+    size_bytes      BIGINT      NOT NULL DEFAULT 0,
+    last_used_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_SANDBOX_TASKS_TABLE = """\
+CREATE TABLE sandbox_tasks (
+    id                  BIGSERIAL   PRIMARY KEY,
+    task_id             TEXT        NOT NULL UNIQUE,
+    conversation_id     BIGINT      NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    requested_by_user_id BIGINT,
+    reply_to_message_id BIGINT,
+    is_master           BOOLEAN     NOT NULL DEFAULT false,
+    status              TEXT        NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled', 'preempted', 'interrupted')),
+    goal                TEXT        NOT NULL,
+    instructions        TEXT        NOT NULL DEFAULT '',
+    input_file_ids      BIGINT[]    NOT NULL DEFAULT '{}',
+    brief               TEXT,
+    artifacts           JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    workspace_changes   TEXT[]      NOT NULL DEFAULT '{}',
+    exec_log            JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    error               TEXT,
+    rounds_used         INTEGER     NOT NULL DEFAULT 0,
+    wakeup_depth        INTEGER     NOT NULL DEFAULT 0,
+    started_at          TIMESTAMPTZ,
+    completed_at        TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+_CREATE_WAKEUP_EVENTS_TABLE = """\
+CREATE TABLE wakeup_events (
+    id                  BIGSERIAL   PRIMARY KEY,
+    source              TEXT        NOT NULL,
+    conversation_id     BIGINT      NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    trigger_user_id     BIGINT,
+    priority            TEXT        NOT NULL DEFAULT 'high'
+        CHECK (priority IN ('high', 'low')),
+    entry_node          TEXT        NOT NULL DEFAULT 'actor',
+    coalesce_key        TEXT,
+    wakeup_depth        INTEGER     NOT NULL DEFAULT 0,
+    status              TEXT        NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'processing', 'done', 'expired', 'failed')),
+    payload             JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    expires_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    processed_at        TIMESTAMPTZ
+);
+"""
+
+_CREATE_IMAGE_GENERATIONS_TABLE = """\
+CREATE TABLE image_generations (
+    id                  BIGSERIAL       PRIMARY KEY,
+    task_id             TEXT            NOT NULL UNIQUE,
+    conversation_id     BIGINT          REFERENCES conversations(id) ON DELETE SET NULL,
+    message_id          BIGINT          REFERENCES messages(id) ON DELETE SET NULL,
+    callback_message_id BIGINT          REFERENCES messages(id) ON DELETE SET NULL,
+    file_id             BIGINT          REFERENCES files(id) ON DELETE SET NULL,
+    status              TEXT            NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'completed', 'failed')),
+    provider_alias      TEXT            NOT NULL DEFAULT '',
+    model_name          TEXT            NOT NULL DEFAULT '',
+    api_type            TEXT            NOT NULL DEFAULT 'openai',
+    prompt              TEXT            NOT NULL,
+    callback_text       TEXT,
+    params              JSONB           NOT NULL DEFAULT '{}'::jsonb,
+    reference_file_ids  BIGINT[]        NOT NULL DEFAULT '{}',
+    mask_file_id        BIGINT          REFERENCES files(id) ON DELETE SET NULL,
+    error               TEXT,
+    created_at          TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    completed_at        TIMESTAMPTZ
 );
 """
 
@@ -206,6 +393,22 @@ CREATE TABLE IF NOT EXISTS llm_providers (
     stream          BOOLEAN         DEFAULT true,
     request_policy  JSONB           NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ     DEFAULT now()
+);
+"""
+
+_CREATE_SEARCH_PROVIDERS_TABLE = """\
+CREATE TABLE search_providers (
+    id              SERIAL          PRIMARY KEY,
+    alias           TEXT            UNIQUE NOT NULL,
+    kind            TEXT            NOT NULL,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+CREATE TABLE search_provider_keys (
+    id              SERIAL          PRIMARY KEY,
+    provider_id     INTEGER         NOT NULL REFERENCES search_providers(id) ON DELETE CASCADE,
+    api_key         TEXT            NOT NULL,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    UNIQUE (provider_id, api_key)
 );
 """
 
@@ -447,6 +650,7 @@ CREATE TABLE tool_usage (
     run_id              TEXT,
     tool                TEXT NOT NULL,
     provider            TEXT NOT NULL,
+    key_id              INTEGER REFERENCES search_provider_keys(id) ON DELETE SET NULL,
     credits             DOUBLE PRECISION CHECK (credits >= 0 AND credits < 'Infinity'::float8),
     duration_ms         INTEGER NOT NULL,
     success             BOOLEAN NOT NULL,
@@ -566,6 +770,102 @@ _CREATE_INDEXES = [
     ON attachments (message_id);
     """,
     """\
+    CREATE INDEX idx_attachments_file
+    ON attachments (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_files_md5
+    ON files (md5);
+    """,
+    """\
+    CREATE INDEX idx_files_gc
+    ON files (last_used_at, id);
+    """,
+    """\
+    CREATE INDEX idx_files_stored_lru
+    ON files (last_used_at, id)
+    WHERE stored;
+    """,
+    """\
+    CREATE INDEX idx_image_generations_time
+    ON image_generations (created_at DESC, id DESC);
+    """,
+    """\
+    CREATE INDEX idx_image_generations_conversation_time
+    ON image_generations (conversation_id, created_at DESC, id DESC);
+    """,
+    """\
+    CREATE INDEX idx_image_generations_file
+    ON image_generations (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_image_assets_scope
+    ON image_assets (scope_type, scope_id, kind);
+    """,
+    """\
+    CREATE INDEX idx_image_assets_file
+    ON image_assets (file_id);
+    """,
+    """\
+    CREATE UNIQUE INDEX uidx_avatars_current
+    ON avatars (subject_type, subject_id)
+    WHERE is_current;
+    """,
+    """\
+    CREATE INDEX idx_avatars_subject_seen
+    ON avatars (subject_type, subject_id, first_seen_at DESC);
+    """,
+    """\
+    CREATE INDEX idx_avatars_file
+    ON avatars (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_stickers_status_scope
+    ON stickers (status, scope_type, scope_id);
+    """,
+    """\
+    CREATE INDEX idx_stickers_file
+    ON stickers (file_id)
+    WHERE file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_stickers_deleted_at
+    ON stickers (deleted_at)
+    WHERE deleted_at IS NOT NULL AND file_id IS NOT NULL;
+    """,
+    """\
+    CREATE INDEX idx_sticker_variants_md5
+    ON sticker_variants (md5);
+    """,
+    """\
+    CREATE INDEX idx_sticker_variants_sticker
+    ON sticker_variants (sticker_id);
+    """,
+    """\
+    CREATE INDEX idx_sticker_sightings_conv_time
+    ON sticker_sightings (conversation_id, seen_at DESC);
+    """,
+    """\
+    CREATE INDEX idx_sticker_sightings_sticker
+    ON sticker_sightings (sticker_id, seen_at DESC);
+    """,
+    """\
+    CREATE INDEX idx_sandbox_tasks_conv_time
+    ON sandbox_tasks (conversation_id, created_at DESC);
+    """,
+    """\
+    CREATE INDEX idx_sandbox_tasks_status
+    ON sandbox_tasks (status, created_at ASC);
+    """,
+    """\
+    CREATE INDEX idx_wakeup_events_pending
+    ON wakeup_events (conversation_id, status, created_at ASC)
+    WHERE status = 'pending';
+    """,
+    """\
     CREATE INDEX idx_user_identities_user
     ON user_identities (user_id);
     """,
@@ -623,9 +923,20 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_ADAPTER_BINDINGS_TABLE,
                 _CREATE_CONVERSATIONS_TABLE,
                 _CREATE_MESSAGES_TABLE,
+                _CREATE_FILES_TABLE,
                 _CREATE_ATTACHMENTS_TABLE,
+                _CREATE_IMAGE_ASSETS_TABLE,
+                _CREATE_AVATARS_TABLE,
+                _CREATE_STICKERS_TABLE,
+                _CREATE_STICKER_VARIANTS_TABLE,
+                _CREATE_STICKER_SIGHTINGS_TABLE,
+                _CREATE_SANDBOX_WORKSPACES_TABLE,
+                _CREATE_SANDBOX_TASKS_TABLE,
+                _CREATE_WAKEUP_EVENTS_TABLE,
+                _CREATE_IMAGE_GENERATIONS_TABLE,
                 _CREATE_LLM_PROVIDERS_TABLE,
                 _CREATE_LLM_ACTIVE_TABLE,
+                _CREATE_SEARCH_PROVIDERS_TABLE,
                 _CREATE_IMAGE_CACHE_TABLE,
                 _CREATE_TRIGGER_CONFIG_TABLE,
                 _SEED_TRIGGER_CONFIG,

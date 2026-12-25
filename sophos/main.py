@@ -11,13 +11,15 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from aiohttp import web
 
-from sophos import observability, permission, prompts, runtime_config
+from sophos import observability, permission, prompts, runtime_config, search_providers
 from sophos.adapter_router import AdapterRouter
 from sophos.api import create_app
+from sophos.avatars import AvatarService, run_avatar_refresh_loop
 from sophos.cleanup import run_cleanup_loop
 from sophos.config import settings
 from sophos.connections import OneBotConnectionManager
 from sophos.db import close_db, init_db
+from sophos.file_store import FileStore
 from sophos.llm.provider_manager import ProviderManager
 from sophos.memory.store import MemoryStore
 from sophos.message_store import MessageStore
@@ -26,7 +28,11 @@ from sophos.pipeline import INGEST_STAGES, RESPONSE_STAGES, Pipeline, PipelineCo
 from sophos.platform import PlatformAdapter
 from sophos.platform_store import PlatformStore
 from sophos.plugins import DbPluginStateStore, PluginManager
+from sophos.sandbox import ExecutorService, SandboxClient, fail_interrupted_sandbox_tasks
+from sophos.stickers import StickerStore
 from sophos.toolkit import runtime as tool_runtime
+from sophos.tools.image_gen import fail_interrupted_image_generations, init_image_config
+from sophos.wakeup import WakeupService
 
 logger = logging.getLogger("sophos")
 
@@ -73,6 +79,10 @@ async def handle_event(
     provider_mgr: ProviderManager,
     session: aiohttp.ClientSession,
     memory_store: MemoryStore | None = None,
+    file_store: FileStore | None = None,
+    avatar_service: AvatarService | None = None,
+    sticker_store: StickerStore | None = None,
+    executor_service: ExecutorService | None = None,
 ) -> None:
     """Normalize and process one platform event through the core pipeline."""
     message = await adapter.normalize_event(event)
@@ -88,7 +98,18 @@ async def handle_event(
         message.external_message_id,
         _describe_message(message),
     )
-    ctx = PipelineContext.from_event(message, adapter, message_service, store, provider_mgr, session)
+    ctx = PipelineContext.from_event(
+        message,
+        adapter,
+        message_service,
+        store,
+        provider_mgr,
+        session,
+        file_store=file_store,
+        avatar_service=avatar_service,
+        sticker_store=sticker_store,
+        executor_service=executor_service,
+    )
     if memory_store is not None:
         ctx.state["memory_store"] = memory_store
     with observability.scope(conversation_id=ctx.conversation_id):
@@ -103,19 +124,30 @@ async def start() -> None:
     # 初始化数据库（建表 + 连接池）
     pool = await init_db()
     await observability.init(pool)
+    file_store = FileStore(pool, data_dir=settings.data_dir)
     store = MessageStore(pool)
     platform_store = PlatformStore(pool)
     router = AdapterRouter()
-    message_service = MessageService(store, platform_store, router)
+    avatar_service = AvatarService(pool, file_store, adapter_router=router)
+    sticker_store = StickerStore(pool, file_store)
+    message_service = MessageService(store, platform_store, router, file_store=file_store)
     interrupted = await store.fail_interrupted_enrichments()
     if interrupted:
         logger.warning("Marked %d interrupted enrichment message(s) as failed", interrupted)
+    interrupted_imgs = await fail_interrupted_image_generations(pool)
+    if interrupted_imgs:
+        logger.warning("Marked %d interrupted image generation task(s) as failed", interrupted_imgs)
+    interrupted_sb = await fail_interrupted_sandbox_tasks(pool)
+    if interrupted_sb:
+        logger.warning("Marked %d interrupted sandbox task(s) as interrupted", interrupted_sb)
 
     # 初始化运行时配置
     await runtime_config.init(pool)
     _configure_file_logging()
     await prompts.init(pool)
     await permission.init(pool)
+    await search_providers.init(pool)
+    await init_image_config(pool)
 
     # 初始化 LLM provider 管理器
     provider_mgr = ProviderManager(pool)
@@ -123,6 +155,32 @@ async def start() -> None:
 
     # 初始化记忆存储
     memory_store = MemoryStore(pool, provider_mgr.get_embedding_provider())
+
+    # 初始化通用异步唤醒与沙箱执行器
+    wakeup_service = WakeupService(
+        pool=pool,
+        store=store,
+        platform_store=platform_store,
+        router=router,
+        message_service=message_service,
+        provider_mgr=provider_mgr,
+        memory_store=memory_store,
+        file_store=file_store,
+        avatar_service=avatar_service,
+        sticker_store=sticker_store,
+    )
+    sandbox_client = SandboxClient()
+    executor_service = ExecutorService(
+        pool=pool,
+        file_store=file_store,
+        provider_mgr=provider_mgr,
+        sandbox_client=sandbox_client,
+        wakeup_service=wakeup_service,
+    )
+    wakeup_service.set_executor_service(executor_service)
+    recovered_wakeups = await wakeup_service.recover_pending()
+    if recovered_wakeups:
+        logger.info("Scheduled recovery for %d conversation(s) with pending wakeups", recovered_wakeups)
 
     # 初始化工具注册表与插件子系统（插件可注册工具、调用内置能力、直连协议端）
     registry = tool_runtime.get_registry()
@@ -153,6 +211,10 @@ async def start() -> None:
             provider_mgr,
             session,
             memory_store=memory_store,
+            file_store=file_store,
+            avatar_service=avatar_service,
+            sticker_store=sticker_store,
+            executor_service=executor_service,
         )
 
     connection_manager = OneBotConnectionManager(
@@ -163,6 +225,7 @@ async def start() -> None:
         store=store,
         provider_mgr=provider_mgr,
         memory_store=memory_store,
+        file_store=file_store,
         on_event=_on_onebot_event,
     )
     await connection_manager.init()
@@ -176,6 +239,11 @@ async def start() -> None:
         adapter_router=router,
         plugin_manager=plugin_manager,
         connection_manager=connection_manager,
+        file_store=file_store,
+        avatar_service=avatar_service,
+        sticker_store=sticker_store,
+        executor_service=executor_service,
+        wakeup_service=wakeup_service,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -183,15 +251,19 @@ async def start() -> None:
     await site.start()
     logger.info("API server listening on %s:%d", settings.api_host, settings.api_port)
 
-    # 启动后台数据清理任务
-    cleanup_task = asyncio.create_task(run_cleanup_loop(pool))
+    # 启动后台数据清理与头像增量刷新任务
+    cleanup_task = asyncio.create_task(run_cleanup_loop(pool, file_store=file_store))
+    avatar_task = asyncio.create_task(run_avatar_refresh_loop(avatar_service))
 
     try:
         await asyncio.Event().wait()
     finally:
+        avatar_task.cancel()
         cleanup_task.cancel()
         await connection_manager.close()
         await plugin_manager.close()
+        await executor_service.close()
+        await wakeup_service.close()
         await runner.cleanup()
         await provider_mgr.close()
         await close_db()

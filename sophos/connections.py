@@ -99,6 +99,7 @@ class OneBotConnectionManager:
         store: Any,
         provider_mgr: Any,
         memory_store: Any | None = None,
+        file_store: Any | None = None,
         on_event: EventCallback | None = None,
         session: aiohttp.ClientSession | None = None,
     ) -> None:
@@ -109,6 +110,7 @@ class OneBotConnectionManager:
         self._store = store
         self._provider_mgr = provider_mgr
         self._memory_store = memory_store
+        self._file_store = file_store
         self._on_event = on_event
         self._session = session
         self._owns_session = session is None
@@ -472,10 +474,14 @@ class OneBotConnectionManager:
             return existing
         self_id = ""
         nickname = ""
+        implementation = "onebot11"
         with contextlib.suppress(TimeoutError, OneBotAPIError, aiohttp.ClientError):
             info = await api.call("get_login_info")
             self_id = str(info.get("user_id") or "")
             nickname = str(info.get("nickname") or "")
+        with contextlib.suppress(TimeoutError, OneBotAPIError, aiohttp.ClientError):
+            version = await api.call("get_version_info")
+            implementation = str(version.get("app_name") or implementation)
         if not self_id:
             self_id = str(runtime_config.get("bot_id") or f"connection-{record.id}")
             nickname = str(runtime_config.get("bot_nickname") or "")
@@ -483,8 +489,12 @@ class OneBotConnectionManager:
             api=api,
             platform_store=self._platform_store,
             self_external_id=self_id,
+            implementation=implementation,
             display_name=nickname,
+            # Keep the binding name stable so messages stored by the fork's
+            # connection manager keep their original binding after upgrading.
             binding_name=f"connection-{record.id}",
+            file_store=self._file_store,
         )
         holder["adapter"] = adapter
         status = self._status.setdefault(record.id, ConnectionStatus())

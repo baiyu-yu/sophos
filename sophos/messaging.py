@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import TYPE_CHECKING, Any
 
 from sophos import observability, runtime_config
 from sophos.adapter_router import AdapterRouter
@@ -81,11 +82,22 @@ def filter_text_bubbles(bubbles: list[str]) -> tuple[list[str], list[str]]:
     return kept, blocked
 
 
+if TYPE_CHECKING:
+    from sophos.file_store import FileStore
+
+
 class MessageService:
-    def __init__(self, store: MessageStore, platform_store: PlatformStore, router: AdapterRouter):
+    def __init__(
+        self,
+        store: MessageStore,
+        platform_store: PlatformStore,
+        router: AdapterRouter,
+        file_store: FileStore | None = None,
+    ):
         self.store = store
         self.platform_store = platform_store
         self.router = router
+        self.file_store = file_store
 
     async def send_message(self, request: SendMessageRequest) -> SentMessage:
         conversation = await self.platform_store.get_conversation(request.conversation_id)
@@ -99,8 +111,7 @@ class MessageService:
             reply_to_message_id = None
 
         parts = split_text_bubbles(request.text)
-        if not parts and not request.inline_media:
-            raise ValueError("message content cannot be empty")
+        blocked: list[str] = []
         if parts:
             parts, blocked = filter_text_bubbles(parts)
             if blocked:
@@ -111,30 +122,101 @@ class MessageService:
                     blocked,
                 )
         if not parts:
-            if not request.inline_media:
-                logger.info("响应全部被过滤，未发送 conversation=%s", conversation.conversation_id)
-                return SentMessage(
-                    message_id=0,
-                    conversation_id=conversation.conversation_id,
-                    external_message_id="",
-                )
+            if not request.inline_media and not request.attachment_ids:
+                if blocked:
+                    logger.info("响应全部被过滤，未发送 conversation=%s", conversation.conversation_id)
+                    return SentMessage(
+                        message_id=0,
+                        conversation_id=conversation.conversation_id,
+                        external_message_id="",
+                    )
+                raise ValueError("message content cannot be empty")
             parts = [""]
 
-        sent: SentMessage | None = None
+        metadata: dict[str, Any] = dict(request.metadata)
+        cached_image_infos: list[dict[str, Any]] = []
+        file_uploads: list[tuple[Any, str]] = []
+        extra_segments: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        filenames_map = metadata.get("filenames") if isinstance(metadata.get("filenames"), dict) else {}
+        if request.attachment_ids:
+            self._require_optional_capability(adapter, Capability.MESSAGE_ATTACHMENT)
+            if self.file_store is None:
+                raise RuntimeError("MessageService requires file_store to send attachments")
+            is_sticker = bool(metadata.get("is_sticker"))
+            for raw_file_id in request.attachment_ids:
+                file_id = int(raw_file_id)
+                stored = await self.file_store.get(file_id)
+                if stored is None:
+                    raise ValueError(f"unknown file_id: {file_id}")
+                if stored.kind == "image":
+                    self._require_optional_capability(adapter, Capability.MESSAGE_IMAGE)
+                    seg_data: dict[str, Any] = {"file_id": stored.id}
+                    if is_sticker:
+                        seg_data["is_sticker"] = True
+                    extra_segments.append(
+                        (
+                            {"type": "image", "data": seg_data},
+                            {"kind": "image", "mime_type": stored.mime_type, "file_id": stored.id},
+                        )
+                    )
+                    if "images" not in metadata:
+                        desc = ""
+                        if stored.phash:
+                            desc = (
+                                await self.store.pool.fetchval(
+                                    "SELECT description FROM image_cache WHERE hash = $1",
+                                    stored.phash,
+                                )
+                                or ""
+                            )
+                        info: dict[str, Any] = {"file_id": stored.id, "status": "completed"}
+                        if stored.phash:
+                            info["hash"] = stored.phash
+                        if desc:
+                            info["description"] = desc
+                        if metadata.get("sticker_id") is not None:
+                            info["sticker_id"] = metadata["sticker_id"]
+                        cached_image_infos.append(info)
+                else:
+                    self._require_optional_capability(adapter, Capability.FILE_UPLOAD)
+                    fname = str(filenames_map.get(str(stored.id)) or filenames_map.get(stored.id) or "").strip()
+                    if not fname:
+                        db_fname = await self.store.pool.fetchval(
+                            "SELECT filename FROM attachments WHERE file_id = $1 AND filename IS NOT NULL LIMIT 1",
+                            stored.id,
+                        )
+                        fname = str(db_fname or f"file_{stored.id}")
+                    file_uploads.append((stored, fname))
+            if cached_image_infos and "images" not in metadata:
+                metadata["images"] = cached_image_infos
+
+        if request.inline_media:
+            self._require_optional_capability(adapter, Capability.MESSAGE_IMAGE)
+            for media in request.inline_media:
+                data = media.get("data") if isinstance(media, dict) else None
+                info = {"kind": str(media.get("type") or "image")}
+                if isinstance(data, dict) and data.get("file_id") is not None:
+                    info["file_id"] = int(data["file_id"])
+                extra_segments.append((media, info))
+
+        last_sent: SentMessage | None = None
         for index, part in enumerate(parts):
             first = index == 0
             last = index == len(parts) - 1
-            segments: list[dict] = []
+            segments: list[dict[str, Any]] = []
             if first and reply_to_message_id is not None:
                 self._require_optional_capability(adapter, Capability.MESSAGE_REPLY)
                 locator = await self.store.get_delivery_locator(reply_to_message_id)
                 if locator is None:
-                    raise ValueError(
-                        f"回复目标消息不存在或尚未成功送达: {reply_to_message_id}（请改用当前对话中已送达的消息 ID）"
-                    )
+                    raise ValueError(f"unknown or undelivered reply_to_message_id: {reply_to_message_id}")
                 binding_id, reply_conversation_id, external_message_id = locator
-                if binding_id != adapter.binding_id or reply_conversation_id != conversation.conversation_id:
-                    raise ValueError("reply target belongs to another adapter binding or conversation")
+                if reply_conversation_id != conversation.conversation_id:
+                    raise ValueError("reply target belongs to another conversation")
+                if binding_id != adapter.binding_id:
+                    raise ValueError(
+                        f"message {reply_to_message_id} was delivered through a previous protocol "
+                        "endpoint and cannot be quoted; send without reply_to_message_id"
+                    )
                 segments.append({"type": "reply", "data": {"external_message_id": external_message_id}})
             if first:
                 for user_id in request.mention_user_ids:
@@ -142,31 +224,79 @@ class MessageService:
                     segments.append({"type": "mention", "data": {"user_id": user_id}})
             if part:
                 segments.append({"type": "text", "data": {"text": part}})
+            attachments: list[dict[str, Any]] = []
             if last:
-                if request.attachment_ids:
-                    self._require_optional_capability(adapter, Capability.MESSAGE_ATTACHMENT)
-                    raise ValueError("attachment materialization is not implemented")
-                if request.inline_media:
-                    self._require_optional_capability(adapter, Capability.MESSAGE_IMAGE)
-                segments.extend(request.inline_media)
-            sent = await self._deliver(
+                for segment, info in extra_segments:
+                    seg_index = len(segments)
+                    segments.append(segment)
+                    att = {"segment_index": seg_index, **info}
+                    attachments.append(att)
+            last_sent = await self._deliver(
                 conversation=conversation,
                 adapter=adapter,
                 segments=segments,
                 reply_to_message_id=reply_to_message_id if first else None,
-                metadata=request.metadata,
+                metadata=metadata if last else dict(request.metadata),
+                attachments=attachments,
             )
-        assert sent is not None
-        return sent
+
+        for stored, fname in file_uploads:
+            upload_fn = getattr(adapter, "upload_file", None)
+            if not callable(upload_fn):
+                raise CapabilityUnavailableError("adapter does not implement upload_file")
+            try:
+                delivered = await upload_fn(conversation, file_id=stored.id, filename=fname)
+            except Exception as exc:
+                with observability.scope(conversation_id=request.conversation_id):
+                    await observability.record_error("upload_file", exc)
+                raise
+            observability.message_sent(conversation.conversation_id)
+            file_segs = [
+                {
+                    "type": "file",
+                    "data": {"file_id": stored.id, "name": fname, "size": stored.size_bytes},
+                }
+            ]
+            file_msg_id = await self.store.save_outbound_message(
+                adapter_binding_id=adapter.binding_id,
+                conversation_id=conversation.conversation_id,
+                sender_identity_id=adapter.self_identity.identity_id,
+                external_message_id=delivered.external_message_id,
+                segments=file_segs,
+                occurred_at=delivered.occurred_at,
+                metadata={},
+                raw_payload=delivered.raw_payload,
+            )
+            await self.store.save_attachments(
+                file_msg_id,
+                [
+                    {
+                        "segment_index": 0,
+                        "kind": "file",
+                        "mime_type": stored.mime_type,
+                        "filename": fname,
+                        "file_id": stored.id,
+                    }
+                ],
+            )
+            last_sent = SentMessage(
+                message_id=file_msg_id,
+                conversation_id=conversation.conversation_id,
+                external_message_id=delivered.external_message_id,
+            )
+
+        assert last_sent is not None
+        return last_sent
 
     async def _deliver(
         self,
         *,
         conversation,
         adapter,
-        segments: list[dict],
+        segments: list[dict[str, Any]],
         reply_to_message_id: int | None,
-        metadata: dict | None,
+        metadata: dict[str, Any],
+        attachments: list[dict[str, Any]] | None = None,
     ) -> SentMessage:
         try:
             delivered = await adapter.send_message(AdapterSendRequest(conversation=conversation, segments=segments))
@@ -186,6 +316,8 @@ class MessageService:
             metadata=metadata,
             raw_payload=delivered.raw_payload,
         )
+        if attachments:
+            await self.store.save_attachments(internal_id, attachments)
         logger.info(
             "已发送消息 conversation=%s internal_id=%s external_id=%s reply_to=%s",
             conversation.conversation_id,
@@ -204,9 +336,7 @@ class MessageService:
         capabilities = getattr(adapter, "capabilities", frozenset())
         if capability not in capabilities:
             binding_id = getattr(adapter, "binding_id", "unknown")
-            raise CapabilityUnavailableError(
-                f"adapter binding {binding_id} does not support {capability.value}"
-            )
+            raise CapabilityUnavailableError(f"adapter binding {binding_id} does not support {capability.value}")
 
     async def recall_message(self, message_id: int) -> None:
         locator = await self.store.get_delivery_locator(message_id)

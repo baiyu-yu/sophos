@@ -9,8 +9,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from sophos import runtime_config
-from sophos.llm.context import apply_schema, format_timestamp, get_display_name
+from sophos.llm.context import format_history_message
 from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import Capability, SendMessageRequest
@@ -44,11 +43,13 @@ class SendMessageTool(Tool):
     group = "messaging"
     name = "send_message"
     description = (
-        "向当前或指定内部会话发送消息；必须提供 text 作为正文（即使只是回复某条消息，也要把内容写进 text）"
+        "向当前或指定内部会话发送消息（支持附带已知 file_id 图片/文件）；"
+        "消息、用户、文件和会话参数均使用 Sophos 内部 ID。"
+        "正文用换页符 \\f 分隔可拆成多条气泡（每段一条，慎用）"
     )
     missing_required_hint = (
-        "send_message 必须提供 text 正文；回复某条消息时也要同时给出 text，"
-        "reply_to_message_id 只决定回复哪条。"
+        "发送文本时必须提供 text 正文；回复某条消息时也要同时给出 text，"
+        "reply_to_message_id 只决定回复哪条；只发送附件时可留空 text。"
     )
     required_capabilities = frozenset({Capability.MESSAGE_SEND.value})
     parameters = {
@@ -57,9 +58,14 @@ class SendMessageTool(Tool):
             "text": {
                 "type": "string",
                 "description": (
-                    "文本正文（必填；只回复某条消息时也要写正文）。"
+                    "文本正文（仅发送图片/文件附件时传空字符串 \"\"）；"
                     "用换页符 \\f 分隔可拆成多条气泡（每段一条，慎用）"
                 ),
+            },
+            "attachment_file_ids": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "随消息发送的本地文件 ID 列表（来自上下文中的 #f123 等）",
             },
             "conversation_id": {"type": "integer", "description": "目标内部会话 ID；默认当前会话"},
             "reply_to_message_id": {
@@ -83,7 +89,11 @@ class SendMessageTool(Tool):
         background = str(params.get("background") or "").strip()
         if conversation_id != current_conversation_id and not background:
             return {"error": "跨会话发送必须提供 background，说明来源、原因和关键信息"}
-        text = re.sub(r"^\[回复[^\]]*\]\s*", "", str(params["text"]))
+        raw_text = params.get("text")
+        text = re.sub(r"^\[回复[^\]]*\]\s*", "", str(raw_text)) if raw_text else ""
+        attachment_ids = tuple(int(fid) for fid in (params.get("attachment_file_ids") or ()))
+        if not text and not attachment_ids:
+            return {"error": "text 和 attachment_file_ids 不能同时为空"}
         metadata: dict[str, Any] = {}
         if background:
             metadata["cross_context"] = {
@@ -102,6 +112,7 @@ class SendMessageTool(Tool):
                     )
                     if user_id is not None
                 ),
+                attachment_ids=attachment_ids,
                 metadata=metadata,
             )
         )
@@ -111,12 +122,15 @@ class SendMessageTool(Tool):
                 "conversation_id": sent.conversation_id,
                 "message": "内容命中响应过滤正则，未发送",
             }
-        return {
+        result: dict[str, Any] = {
             "status": "ok",
             "message_id": sent.message_id,
             "conversation_id": sent.conversation_id,
             "message_text": text,
         }
+        if attachment_ids:
+            result["attachment_file_ids"] = list(attachment_ids)
+        return result
 
 
 class RecallMessageTool(Tool):
@@ -175,28 +189,12 @@ class QueryMessagesTool(Tool):
             limit=limit,
         )
         await store.touch_accessed([int(row["id"]) for row in rows])
-        lines = [self._format_row(row) for row in rows]
+        lines = [format_history_message(row) for row in rows]
         return {
             "conversation_id": conversation_id,
             "messages": "\n".join(lines) if lines else "(无记录)",
             "count": len(lines),
         }
-
-    @staticmethod
-    def _format_row(row: dict[str, Any]) -> str:
-        schema = (
-            runtime_config.get("llm_bot_schema")
-            if row.get("source") == "sophos"
-            else runtime_config.get("llm_user_schema")
-        )
-        return apply_schema(
-            schema,
-            time=format_timestamp(row),
-            mid=str(row["id"]),
-            name="Sophos" if row.get("source") == "sophos" else get_display_name(row),
-            uid="" if row.get("source") == "sophos" else str(row.get("user_id", "")),
-            message=str(row.get("plain_text") or ""),
-        )
 
 
 class GetUserTool(Tool):
@@ -257,74 +255,6 @@ class GetConversationTool(Tool):
         return result
 
 
-class ListConversationMembersTool(Tool):
-    group = "directory"
-    name = "list_conversation_members"
-    description = "列出当前或指定内部会话的成员，返回内部用户 ID"
-    required_capabilities = frozenset({Capability.MEMBER_LIST.value})
-    parameters = {
-        "type": "object",
-        "properties": {
-            "conversation_id": {"type": "integer", "description": "内部会话 ID；默认当前会话"}
-        },
-    }
-
-    async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        service: MessageService = context["message_service"]
-        conversation_id = int(params.get("conversation_id") or context["conversation_id"])
-        conversation = await service.platform_store.get_conversation(conversation_id)
-        if conversation is None:
-            return {"error": f"会话不存在: {conversation_id}"}
-        adapter = service.router.for_account(conversation.account_id, Capability.MEMBER_LIST)
-        method = getattr(adapter, "list_conversation_members", None)
-        if method is None:
-            return {"error": "当前适配器未实现成员目录能力"}
-        return {"conversation_id": conversation_id, "members": await method(conversation)}
-
-
-class ModerateMemberTool(Tool):
-    category = "output"
-    group = "moderation"
-    name = "moderate_member"
-    description = "在会话中移除、禁言或解除禁言内部用户"
-    required_capabilities = frozenset({Capability.MEMBER_MODERATE.value})
-    parameters = {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["kick", "ban", "unban"], "description": "管理动作"},
-            "user_id": {"type": "integer", "description": "目标内部用户 ID"},
-            "conversation_id": {"type": "integer", "description": "内部会话 ID；默认当前会话"},
-            "duration_seconds": {"type": "integer", "minimum": 0, "description": "禁言秒数，默认 1800"},
-            "reason": {"type": "string", "description": "管理原因；平台不支持时仅用于审计"},
-        },
-        "required": ["action", "user_id"],
-    }
-
-    async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        service: MessageService = context["message_service"]
-        conversation_id = int(params.get("conversation_id") or context["conversation_id"])
-        conversation = await service.platform_store.get_conversation(conversation_id)
-        if conversation is None:
-            return {"error": f"会话不存在: {conversation_id}"}
-        adapter = service.router.for_account(conversation.account_id, Capability.MEMBER_MODERATE)
-        method = getattr(adapter, "moderate_member", None)
-        if method is None:
-            return {"error": "当前适配器未实现成员管理能力"}
-        await method(
-            conversation,
-            user_id=int(params["user_id"]),
-            action=str(params["action"]),
-            duration_seconds=params.get("duration_seconds"),
-            reason=params.get("reason"),
-        )
-        return {
-            "status": "ok",
-            "conversation_id": conversation_id,
-            "user_id": int(params["user_id"]),
-            "action": str(params["action"]),
-        }
-
-
 ALL_MESSAGING_TOOLS: list[Tool] = [
     SendMessageTool(),
     FinishWithoutReplyTool(),
@@ -332,6 +262,4 @@ ALL_MESSAGING_TOOLS: list[Tool] = [
     QueryMessagesTool(),
     GetUserTool(),
     GetConversationTool(),
-    ListConversationMembersTool(),
-    ModerateMemberTool(),
 ]

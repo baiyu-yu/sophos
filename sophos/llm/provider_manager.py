@@ -6,6 +6,7 @@
 - 模型列表拉取与缓存
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -27,10 +28,11 @@ logger = logging.getLogger(__name__)
 
 
 _VALID_API_TYPES = {"openai", "gemini", "anthropic"}
+_OPENAI_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?(?:/openai)?$")
 
 
 def _normalize_base_urls(raw: Any) -> dict[str, str]:
-    """清理 base_urls：JSON 字符串自动解析，去空值/首尾空白，只保留合法 API 类型。"""
+    """清理 base_urls：JSON 字符串自动解析，去空值/首尾空白，规范化各 API URL。"""
     if isinstance(raw, str):
         raw = json.loads(raw)
     if not isinstance(raw, dict):
@@ -39,27 +41,34 @@ def _normalize_base_urls(raw: Any) -> dict[str, str]:
     for key, value in raw.items():
         if key not in _VALID_API_TYPES or not isinstance(value, str):
             continue
-        stripped = value.strip()
-        if stripped:
-            normalized[key] = stripped
+        stripped = value.strip().rstrip("/")
+        if not stripped:
+            continue
+        if key == "anthropic":
+            stripped = stripped.removesuffix("/v1")
+        normalized[key] = stripped
     return normalized
 
 
 def resolve_base_url(base_urls: Any, api_type: str) -> str:
     """从 base_urls 字典解析出指定 api_type 的 base URL。
 
-    优先级：
-    1. 有显式 per-type URL → 直接用
-    2. 从 openai URL 推导：去掉尾部 /v\\d+(beta\\d*)?
+    规范约定：
+    - openai:    含版本路径（如 https://api.openai.com/v1）
+    - gemini:    填到 models 的父级路径（如 https://generativelanguage.googleapis.com/v1beta 或 https://aiplatform.googleapis.com/v1/publishers/google）
+    - anthropic: 不含 /v1（如 https://api.anthropic.com，请求时拼 /v1/messages）
     """
     base_urls = _normalize_base_urls(base_urls)
-    explicit_url = base_urls.get(api_type, "").rstrip("/")
+    explicit_url = base_urls.get(api_type, "")
     if explicit_url:
         return explicit_url
-    openai_url = base_urls.get("openai", "").rstrip("/")
+    openai_url = base_urls.get("openai", "")
     if api_type == "openai" or not openai_url:
         return openai_url
-    return re.sub(r"/v\d+(?:beta\d*)?$", "", openai_url)
+    root = _OPENAI_VERSION_SUFFIX_RE.sub("", openai_url)
+    if api_type == "gemini":
+        return f"{root}/v1beta"
+    return root
 
 
 class ProviderManager:
@@ -76,6 +85,11 @@ class ProviderManager:
         self._collector_alias: str = ""
         self._collector_model: str = ""
         self._collector_api_type: str = "openai"
+        # Executor slot (async sandbox task execution; falls back to default if unset)
+        self._executor_provider: LLMProvider | None = None
+        self._executor_alias: str = ""
+        self._executor_model: str = ""
+        self._executor_api_type: str = "openai"
         # Vision slot
         self._vision_provider: LLMProvider | None = None
         self._vision_alias: str = ""
@@ -113,6 +127,7 @@ class ProviderManager:
                 self._current_model,
             )
             await self._init_collector()
+            await self._init_executor()
             await self._init_vision()
             await self._init_trigger()
             await self._init_embedding()
@@ -122,6 +137,7 @@ class ProviderManager:
         if not settings.llm_base_url:
             logger.warning("No LLM provider configured (DB empty, LLM_BASE_URL not set)")
             await self._init_collector()
+            await self._init_executor()
             await self._init_vision()
             await self._init_trigger()
             await self._init_embedding()
@@ -129,9 +145,32 @@ class ProviderManager:
 
         await self._seed_from_env()
         await self._init_collector()
+        await self._init_executor()
         await self._init_vision()
         await self._init_trigger()
         await self._init_embedding()
+
+    async def _init_executor(self) -> None:
+        """Load optional executor slot; falls back to default provider when unset."""
+        row = await self._pool.fetchrow(
+            """
+            SELECT p.id, p.alias, p.base_urls, p.api_key, p.request_policy,
+                   a.extra_body, p.stream, a.request_timeout,
+                   a.model, a.api_type
+            FROM llm_active a
+            JOIN llm_providers p ON p.id = a.provider_id
+            WHERE a.key = 'executor'
+            """,
+        )
+        if not row:
+            logger.info("No executor provider configured (will fallback to default)")
+            return
+        self._apply_executor_row(row, api_type=row.get("api_type", "openai") or "openai")
+        logger.info(
+            "Loaded executor provider from DB: %s / %s",
+            self._executor_alias,
+            self._executor_model,
+        )
 
     async def _init_collector(self) -> None:
         """Load the collector slot independently from default and trigger."""
@@ -342,6 +381,9 @@ class ProviderManager:
         if self._collector_provider is not None:
             await self._collector_provider.close()
             self._collector_provider = None
+        if self._executor_provider is not None:
+            await self._executor_provider.close()
+            self._executor_provider = None
         if self._vision_provider is not None:
             await self._vision_provider.close()
             self._vision_provider = None
@@ -371,6 +413,10 @@ class ProviderManager:
             info["collector_alias"] = self._collector_alias
             info["collector_model"] = self._collector_model
             info["collector_api_type"] = self._collector_api_type
+        if self._executor_alias:
+            info["executor_alias"] = self._executor_alias
+            info["executor_model"] = self._executor_model
+            info["executor_api_type"] = self._executor_api_type
         if self._vision_alias:
             info["vision_alias"] = self._vision_alias
             info["vision_model"] = self._vision_model
@@ -393,6 +439,12 @@ class ProviderManager:
         if self._collector_provider is None:
             raise RuntimeError("No collector provider configured")
         return self._collector_provider
+
+    def get_executor_provider(self) -> LLMProvider:
+        """Get executor provider, falling back to default provider when unset."""
+        if self._executor_provider is not None:
+            return self._executor_provider
+        return self.get_provider()
 
     def get_trigger_provider(self) -> LLMProvider | None:
         """获取 trigger provider。未配置时返回 None。"""
@@ -532,7 +584,15 @@ class ProviderManager:
         image_bound = await self._pool.fetchval(
             """
             SELECT 1 FROM custom_tools
-            WHERE name = 'generate_image' AND provider_alias = $1 AND model_name IS NOT NULL
+            WHERE name = 'generate_image'
+              AND (
+                  (provider_alias = $1 AND model_name IS NOT NULL)
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(COALESCE(config->'slots', '[]'::jsonb)) AS s
+                      WHERE s->>'provider_alias' = $1
+                  )
+              )
             """,
             alias,
         )
@@ -581,19 +641,44 @@ class ProviderManager:
             )
         image_row = await self._pool.fetchrow(
             """
-            SELECT provider_alias, model_name, api_type
+            SELECT provider_alias, model_name, api_type, config
             FROM custom_tools
             WHERE name = 'generate_image'
             """,
         )
-        if image_row and image_row["provider_alias"] and image_row["model_name"]:
-            active_by_alias.setdefault(image_row["provider_alias"], []).append(
-                {
-                    "key": "image",
-                    "model": image_row["model_name"],
-                    "api_type": image_row.get("api_type", "openai") or "openai",
-                }
-            )
+        if image_row:
+            raw_img_cfg = image_row.get("config")
+            if isinstance(raw_img_cfg, str):
+                try:
+                    raw_img_cfg = json.loads(raw_img_cfg)
+                except json.JSONDecodeError:
+                    raw_img_cfg = {}
+            img_slots = raw_img_cfg.get("slots") if isinstance(raw_img_cfg, dict) else None
+            if isinstance(img_slots, list) and img_slots:
+                for slot in img_slots:
+                    if not isinstance(slot, dict):
+                        continue
+                    s_alias = slot.get("provider_alias")
+                    s_model = slot.get("model_name")
+                    if not s_alias or not s_model:
+                        continue
+                    s_name = slot.get("name") or "default"
+                    slot_key = "image" if len(img_slots) == 1 and s_name == "default" else f"image:{s_name}"
+                    active_by_alias.setdefault(s_alias, []).append(
+                        {
+                            "key": slot_key,
+                            "model": s_model,
+                            "api_type": slot.get("api_type") or "openai",
+                        }
+                    )
+            elif image_row["provider_alias"] and image_row["model_name"]:
+                active_by_alias.setdefault(image_row["provider_alias"], []).append(
+                    {
+                        "key": "image",
+                        "model": image_row["model_name"],
+                        "api_type": image_row.get("api_type", "openai") or "openai",
+                    }
+                )
 
         result = []
         for r in rows:
@@ -628,7 +713,7 @@ class ProviderManager:
             WHERE p.alias = $1 AND a.key = ANY($2::text[])
             """,
             alias,
-            ["default", "collector", "vision", "trigger"],
+            ["default", "collector", "executor", "vision", "trigger"],
         )
         for row in rows:
             api_type = row.get("api_type", "openai") or "openai"
@@ -640,6 +725,10 @@ class ProviderManager:
                 if self._collector_provider is not None:
                     await self._collector_provider.close()
                 self._apply_collector_row(row, api_type=api_type)
+            elif row["key"] == "executor":
+                if self._executor_provider is not None:
+                    await self._executor_provider.close()
+                self._apply_executor_row(row, api_type=api_type)
             elif row["key"] == "vision":
                 if self._vision_provider is not None:
                     await self._vision_provider.close()
@@ -658,10 +747,60 @@ class ProviderManager:
 
     # ── 模型列表 ─────────────────────────────────────────────
 
-    async def fetch_models(self, alias: str) -> list[str] | str:
-        """从 provider 的 /v1/models 拉取模型列表，更新 DB 缓存。
+    @staticmethod
+    async def _fetch_endpoint_models(
+        session: aiohttp.ClientSession,
+        api_type: str,
+        base_url: str,
+        api_key: str,
+    ) -> tuple[str, list[str] | None, str | None]:
+        """按指定 API 官方格式拉取模型列表，返回 (api_type, models, error)。"""
+        base = base_url.rstrip("/")
+        if api_type == "openai":
+            url = f"{base}/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+        elif api_type == "anthropic":
+            url = f"{base}/v1/models?limit=1000"
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+        elif api_type == "gemini":
+            url = f"{base}/models?pageSize=1000"
+            headers = {"x-goog-api-key": api_key}
+        else:
+            return api_type, None, f"不支持的 API 类型: {api_type}"
 
-        返回模型名列表，或错误信息字符串。
+        try:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    return api_type, None, f"({resp.status}) {body[:160]}"
+                data = await resp.json(content_type=None)
+        except Exception as exc:
+            return api_type, None, str(exc) or type(exc).__name__
+
+        if not isinstance(data, dict):
+            return api_type, None, "响应不是 JSON 对象"
+
+        if api_type == "gemini" and isinstance(data.get("models"), list):
+            models = [
+                str(item["name"]).removeprefix("models/").strip()
+                for item in data["models"]
+                if isinstance(item, dict) and item.get("name")
+            ]
+        elif isinstance(data.get("data"), list):
+            models = [
+                str(item["id"]).strip()
+                for item in data["data"]
+                if isinstance(item, dict) and item.get("id")
+            ]
+        else:
+            return api_type, None, "响应缺少模型列表字段"
+
+        return api_type, [m for m in models if m], None
+
+    async def fetch_models(self, alias: str) -> list[str] | str:
+        """并发请求该 provider 所有已配置 URL 的官方模型列表接口，合并去重后更新 DB。
+
+        只要至少一个接口成功即合并入库；全部失败时汇总返回错误信息。
         """
         row = await self._pool.fetchrow(
             "SELECT base_urls, api_key FROM llm_providers WHERE alias = $1",
@@ -671,26 +810,38 @@ class ProviderManager:
             return f"provider '{alias}' 不存在"
 
         fm_base_urls = _normalize_base_urls(row.get("base_urls"))
-        openai_url = fm_base_urls.get("openai", "").rstrip("/")
-        if not openai_url:
-            return f"provider '{alias}' 未配置 OpenAI Base URL，无法拉取 /models"
-        url = openai_url + "/models"
-        headers = {
-            "Authorization": f"Bearer {row['api_key']}",
-        }
-        try:
-            async with (
-                aiohttp.ClientSession() as session,
-                session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp,
-            ):
-                if resp.status != 200:
-                    body = await resp.text()
-                    return f"拉取失败 ({resp.status}): {body[:200]}"
-                data = await resp.json()
-        except Exception as e:
-            return f"拉取失败: {e}"
+        targets = [
+            (api_type, fm_base_urls[api_type])
+            for api_type in ("openai", "anthropic", "gemini")
+            if fm_base_urls.get(api_type)
+        ]
+        if not targets:
+            return f"provider '{alias}' 未配置任何 Base URL，无法拉取模型列表"
 
-        model_ids = sorted(item["id"] for item in data.get("data", []))
+        api_key = row["api_key"]
+        async with aiohttp.ClientSession() as session:
+            outcomes = await asyncio.gather(
+                *(
+                    self._fetch_endpoint_models(session, api_type, url, api_key)
+                    for api_type, url in targets
+                )
+            )
+
+        collected: set[str] = set()
+        errors: list[str] = []
+        succeeded = 0
+        for api_type, models, err in outcomes:
+            if models is not None:
+                succeeded += 1
+                collected.update(models)
+            elif err:
+                errors.append(f"{api_type}: {err}")
+                logger.debug("fetch_models partial failure for %s (%s): %s", alias, api_type, err)
+
+        if succeeded == 0:
+            return f"拉取失败 — {'; '.join(errors)}"
+
+        model_ids = sorted(collected)
         models_json = json.dumps(model_ids, ensure_ascii=False)
         await self._pool.execute(
             "UPDATE llm_providers SET models = $1::jsonb WHERE alias = $2",
@@ -732,6 +883,9 @@ class ProviderManager:
         elif slot == "collector" and self._collector_provider is not None:
             self._collector_provider._extra_body = parsed or {}
             logger.debug("Hot-reloaded extra_body for collector slot")
+        elif slot == "executor" and self._executor_provider is not None:
+            self._executor_provider._extra_body = parsed or {}
+            logger.debug("Hot-reloaded extra_body for executor slot")
         elif slot == "vision" and self._vision_provider is not None:
             self._vision_provider._extra_body = parsed or {}
             logger.debug("Hot-reloaded extra_body for vision slot")
@@ -758,6 +912,7 @@ class ProviderManager:
         provider = {
             "default": self._provider,
             "collector": self._collector_provider,
+            "executor": self._executor_provider,
             "vision": self._vision_provider,
             "trigger": self._trigger_provider,
             "embedding": self._embedding_provider,
@@ -891,6 +1046,56 @@ class ProviderManager:
         return f"已切换 collector 到 {alias} / {model}" + (
             f" (api_type={api_type})" if api_type != "openai" else ""
         )
+
+    async def switch_executor(self, alias: str, model: str, *, api_type: str = "openai") -> str:
+        """Hot-switch the executor slot."""
+        row, err = await self._fetch_and_validate(alias, api_type, "executor")
+        if err:
+            return err
+        existing_timeout = (
+            await self._pool.fetchval(
+                "SELECT request_timeout FROM llm_active WHERE key = 'executor'",
+            )
+            or 90
+        )
+        if self._executor_provider is not None:
+            await self._executor_provider.close()
+        self._apply_executor_row(
+            {**dict(row), "model": model, "extra_body": None, "request_timeout": existing_timeout},
+            api_type=api_type,
+        )
+        await self._pool.execute(
+            """
+            INSERT INTO llm_active (key, provider_id, model, api_type, extra_body, request_timeout, updated_at)
+            VALUES ('executor', $1, $2, $3, NULL, $4, now())
+            ON CONFLICT (key) DO UPDATE
+            SET provider_id = EXCLUDED.provider_id,
+                model = EXCLUDED.model,
+                api_type = EXCLUDED.api_type,
+                extra_body = NULL,
+                updated_at = EXCLUDED.updated_at
+            """,
+            row["id"],
+            model,
+            api_type,
+            existing_timeout,
+        )
+        logger.info("Switched executor to %s / %s (api_type=%s)", alias, model, api_type)
+        return f"已切换 executor 到 {alias} / {model}" + (
+            f" (api_type={api_type})" if api_type != "openai" else ""
+        )
+
+    async def clear_executor(self) -> str:
+        """Clear independent executor slot binding so it falls back to default."""
+        if self._executor_provider is not None:
+            await self._executor_provider.close()
+        self._executor_provider = None
+        self._executor_alias = ""
+        self._executor_model = ""
+        self._executor_api_type = ""
+        await self._pool.execute("DELETE FROM llm_active WHERE key = 'executor'")
+        logger.info("Cleared independent executor slot; falling back to default")
+        return "已重置 executor 为跟随主模型"
 
     async def switch_vision(self, alias: str, model: str, *, api_type: str = "openai") -> str:
         """热切换 vision slot 到指定 provider + model。"""
@@ -1142,8 +1347,12 @@ class ProviderManager:
                 await self._pool.execute(
                     "ALTER TABLE memories ADD COLUMN embedding_new vector;",
                 )
+            with suppress(asyncpg.DuplicateColumnError):
+                await self._pool.execute(
+                    "ALTER TABLE stickers ADD COLUMN embedding_new vector;",
+                )
 
-            # 分批 re-embed
+            # 分批 re-embed memories
             batch_size = 50
             total = 0
             while True:
@@ -1163,13 +1372,53 @@ class ProviderManager:
                             str(vec),
                         )
                 total += len(rows)
-                logger.info("Migration progress: %d rows re-embedded", total)
+                logger.info("Migration progress: %d memory rows re-embedded", total)
+
+            # 分批 re-embed stickers
+            from sophos.stickers import sticker_embedding_text
+
+            sticker_total = 0
+            while True:
+                s_rows = await self._pool.fetch(
+                    """
+                    SELECT id, usage, image_text, description, aliases
+                    FROM stickers
+                    WHERE status = 'active' AND embedding_new IS NULL
+                    ORDER BY id
+                    LIMIT $1
+                    """,
+                    batch_size,
+                )
+                if not s_rows:
+                    break
+                s_texts = [
+                    sticker_embedding_text(
+                        r["usage"] or "",
+                        r["image_text"] or "",
+                        r["description"] or "",
+                        r["aliases"] or (),
+                    )
+                    or "表情包"
+                    for r in s_rows
+                ]
+                s_vectors = await new_provider.embed(s_texts)
+                async with self._pool.acquire() as conn:
+                    for row, vec in zip(s_rows, s_vectors, strict=True):
+                        await conn.execute(
+                            "UPDATE stickers SET embedding_new = $2::vector WHERE id = $1",
+                            row["id"],
+                            str(vec),
+                        )
+                sticker_total += len(s_rows)
+                logger.info("Migration progress: %d sticker rows re-embedded", sticker_total)
 
             # 原子切换
             async with self._pool.acquire() as conn:
                 await conn.execute("DROP INDEX IF EXISTS idx_memories_embedding;")
                 await conn.execute("ALTER TABLE memories DROP COLUMN embedding;")
                 await conn.execute("ALTER TABLE memories RENAME COLUMN embedding_new TO embedding;")
+                await conn.execute("ALTER TABLE stickers DROP COLUMN embedding;")
+                await conn.execute("ALTER TABLE stickers RENAME COLUMN embedding_new TO embedding;")
                 try:
                     await conn.execute(
                         "CREATE INDEX idx_memories_embedding ON memories USING hnsw (embedding vector_cosine_ops);"
@@ -1362,6 +1611,37 @@ class ProviderManager:
         self._collector_provider.usage_alias = row["alias"]
         self._collector_model = row["model"]
         self._collector_api_type = api_type
+
+    def _apply_executor_row(
+        self,
+        row: dict[str, Any] | asyncpg.Record,
+        api_type: str = "openai",
+    ) -> None:
+        """Build the executor provider for background sandbox tasks."""
+        extra_body = row.get("extra_body")
+        if isinstance(extra_body, str):
+            extra_body = json.loads(extra_body)
+        kwargs = {
+            "base_url": resolve_base_url(row.get("base_urls"), api_type),
+            "api_key": row["api_key"],
+            "model": row["model"],
+            "default_temperature": runtime_config.get("llm_temperature"),
+            "default_max_tokens": runtime_config.get("llm_max_tokens"),
+            "request_timeout": row.get("request_timeout", 90) or 90,
+            "stream": row.get("stream", True) if row.get("stream") is not None else True,
+            "extra_body": extra_body,
+        }
+        if api_type == "gemini":
+            self._executor_provider = GeminiProvider(**kwargs)
+        elif api_type == "anthropic":
+            self._executor_provider = AnthropicProvider(**kwargs)
+        else:
+            policy = ProviderPolicy.from_value(row.get("request_policy"))
+            self._executor_provider = OpenAICompatProvider(**kwargs, request_policy=policy.openai)
+        self._executor_alias = row["alias"]
+        self._executor_provider.usage_alias = row["alias"]
+        self._executor_model = row["model"]
+        self._executor_api_type = api_type
 
     async def _seed_from_env(self) -> None:
         """从 .env 配置 seed 一个 'default' provider 到 DB。"""

@@ -7,6 +7,8 @@ import {
   NDropdown,
   NInput,
   NSpace,
+  NTabPane,
+  NTabs,
   NTag,
   NText,
   useMessage,
@@ -27,6 +29,7 @@ import {
 import { computed, onMounted, reactive, ref } from 'vue'
 import api from '@/api'
 import { useTheme } from '@/composables/useTheme'
+import SearchProvidersPanel from '@/components/SearchProvidersPanel.vue'
 import openaiIcon from '@lobehub/icons-static-svg/icons/openai.svg'
 import anthropicIcon from '@lobehub/icons-static-svg/icons/anthropic.svg'
 import geminiIcon from '@lobehub/icons-static-svg/icons/gemini.svg'
@@ -55,6 +58,8 @@ const message = useMessage()
 const { isDark } = useTheme()
 
 const providers = ref<ProviderItem[]>([])
+const activeTab = ref<'llm' | 'search'>('llm')
+const searchPanel = ref<InstanceType<typeof SearchProvidersPanel> | null>(null)
 const loading = ref(false)
 const refreshingModels = ref(new Set<string>())
 const activatingModel = ref(new Set<string>())
@@ -98,13 +103,23 @@ const addForm = reactive<{
 
 const apiTypes: ApiType[] = ['openai', 'anthropic', 'gemini']
 
-const providerCountLabel = computed(() => `${providers.value.length} 个模型服务商`)
+const providerCountLabel = computed(() => activeTab.value === 'llm'
+  ? `${providers.value.length} 个模型服务商`
+  : `${searchPanel.value?.count ?? 0} 个搜索服务商`)
 
 function providerLabel(apiType: ApiType): string {
   return {
     openai: 'OpenAI',
     anthropic: 'Anthropic',
     gemini: 'Gemini',
+  }[apiType]
+}
+
+function providerPlaceholder(apiType: ApiType): string {
+  return {
+    openai: 'https://api.openai.com/v1',
+    anthropic: 'https://api.anthropic.com',
+    gemini: 'https://generativelanguage.googleapis.com/v1beta',
   }[apiType]
 }
 
@@ -336,13 +351,12 @@ onMounted(loadProviders)
   <div class="providers-page">
     <div class="page-header">
       <div>
-        <h1 class="page-title">模型服务商</h1>
-        <p class="page-subtitle">管理模型服务商的 Base URL 和 API Key</p>
+        <h1 class="page-title">服务商</h1>
       </div>
       <div class="page-actions glass-panel">
         <NSpace align="center" :size="12">
           <NText depth="3">{{ providerCountLabel }}</NText>
-          <NButton type="primary" @click="openAddDrawer">
+          <NButton type="primary" @click="activeTab === 'llm' ? openAddDrawer() : searchPanel?.openAddDrawer()">
             <template #icon><Plus :size="16" /></template>
             添加
           </NButton>
@@ -350,6 +364,8 @@ onMounted(loadProviders)
       </div>
     </div>
 
+    <NTabs v-model:value="activeTab" type="line" animated class="provider-tabs">
+      <NTabPane name="llm" tab="模型">
     <div class="providers-grid">
       <NCard
         v-for="provider in providers"
@@ -470,7 +486,7 @@ onMounted(loadProviders)
             <template v-if="isEditing(provider.alias)">
               <NInput
                 v-model:value="editDrafts[provider.alias][apiType]"
-                :placeholder="`${providerLabel(apiType)} Base URL`"
+                :placeholder="providerPlaceholder(apiType)"
               />
             </template>
             <template v-else>
@@ -541,6 +557,11 @@ onMounted(loadProviders)
         暂无模型服务商
       </div>
     </div>
+      </NTabPane>
+      <NTabPane name="search" tab="联网搜索" display-directive="show:lazy">
+        <SearchProvidersPanel ref="searchPanel" />
+      </NTabPane>
+    </NTabs>
 
     <NDrawer v-model:show="addDrawerOpen" placement="right" :width="440">
       <NDrawerContent title="添加模型服务商" closable>
@@ -573,7 +594,7 @@ onMounted(loadProviders)
 
             <label class="field-label">
               <span>Gemini Base URL</span>
-              <NInput v-model:value="addForm.gemini" placeholder="https://generativelanguage.googleapis.com" />
+              <NInput v-model:value="addForm.gemini" placeholder="https://generativelanguage.googleapis.com/v1beta" />
             </label>
 
             <label class="field-label">
@@ -652,6 +673,10 @@ onMounted(loadProviders)
 .page-subtitle {
   margin-top: 6px;
   opacity: 0.68;
+}
+
+.provider-tabs :deep(.n-tab-pane) {
+  padding-top: 14px;
 }
 
 .providers-grid {

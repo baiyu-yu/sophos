@@ -10,13 +10,13 @@ import random
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import aiohttp
 import asyncpg
 
-from sophos import alerting, observability, prompts, runtime_config, trigger
+from sophos import alerting, observability, prompts, runtime_config, search_providers, trigger
 from sophos.agent import (
     AgentTool,
     LLMNodeExecutor,
@@ -28,6 +28,7 @@ from sophos.agent import (
 from sophos.agent.config import load_active_workflow
 from sophos.agent.runs import get_run_tracker
 from sophos.agent.workflow import NodeSpec
+from sophos.avatars import AvatarService, build_avatar_change_notice
 from sophos.commands import (
     CommandContext,
     handle_bot_command,
@@ -44,9 +45,10 @@ from sophos.commands import (
 from sophos.config import settings
 from sophos.db import get_pool
 from sophos.enrichment import get_enrichment_registry
-from sophos.identity_prompt import build_prompt_values
+from sophos.file_store import FileStore
+from sophos.identity_prompt import build_prompt_values, format_turn_runtime_block
 from sophos.llm.context import (
-    build_chat_context_snapshot,
+    build_messages_from_rows,
     format_image_descriptions,
     format_new_messages,
     format_timestamp,
@@ -55,12 +57,15 @@ from sophos.llm.context import (
 from sophos.llm.provider_manager import ProviderManager
 from sophos.llm.tool_text import parse_textual_tool_call
 from sophos.memory.association import auto_retrieve, format_association_block
-from sophos.memory.profile import build_profile_block
+from sophos.memory.profile import build_core_profile_block, build_user_profile_block
 from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import ConversationKind, MessageEvent, PlatformAdapter, SendMessageRequest
+from sophos.sandbox import ExecutorService
+from sophos.stickers import StickerStore, format_top_stickers_block
 from sophos.toolkit import ToolRegistry
 from sophos.toolkit import runtime as tool_runtime
+from sophos.tools.sandbox import SANDBOX_TOOL_NAMES
 from sophos.vision import process_message_images
 
 logger = logging.getLogger("sophos")
@@ -86,6 +91,10 @@ class PipelineContext:
     store: MessageStore
     provider_mgr: ProviderManager
     session: aiohttp.ClientSession
+    file_store: FileStore | None = None
+    avatar_service: AvatarService | None = None
+    sticker_store: StickerStore | None = None
+    executor_service: ExecutorService | None = None
 
     # ── 可变状态（stage 间共享）──
     state: dict[str, Any] = field(default_factory=dict)
@@ -99,6 +108,10 @@ class PipelineContext:
         store: MessageStore,
         provider_mgr: ProviderManager,
         session: aiohttp.ClientSession,
+        file_store: FileStore | None = None,
+        avatar_service: AvatarService | None = None,
+        sticker_store: StickerStore | None = None,
+        executor_service: ExecutorService | None = None,
     ) -> "PipelineContext":
         """从适配器规范化消息构建内部上下文。"""
         segments = message.segments
@@ -115,6 +128,10 @@ class PipelineContext:
             store=store,
             provider_mgr=provider_mgr,
             session=session,
+            file_store=file_store,
+            avatar_service=avatar_service,
+            sticker_store=sticker_store,
+            executor_service=executor_service,
         )
 
 
@@ -200,10 +217,13 @@ async def _process_event_images(
     pool = ctx.store.pool
 
     context_messages: list[dict[str, Any]] | None = None
-    if runtime_config.get("vision_context_messages") > 0:
+    vision_limit = runtime_config.get("vision_context_messages")
+    if vision_limit > 0:
         rows = await ctx.store.get_context(
             conversation_id=ctx.conversation_id,
-            limit=runtime_config.get("vision_context_messages"),
+            limit=vision_limit,
+            anchor_scope="vision",
+            high_limit=max(vision_limit, vision_limit * 2),
         )
         if rows:
             context_messages = [
@@ -218,6 +238,10 @@ async def _process_event_images(
 
     tracker = get_run_tracker()
     tracker.stage("vision", ctx.conversation_id, {"status": "started", "message_id": message_id})
+    sender_obj = getattr(getattr(ctx, "message", None), "sender", None)
+    sender_identity_id = sender_obj.identity_id if sender_obj is not None else None
+    get_embed = getattr(ctx.provider_mgr, "get_embedding_provider", None)
+    embedding_provider = get_embed() if callable(get_embed) else None
     recognition = asyncio.create_task(
         process_message_images(
             ctx.segments,
@@ -225,8 +249,15 @@ async def _process_event_images(
             session=ctx.session,
             vision_provider=vision_provider,
             context_messages=context_messages,
+            conversation_id=ctx.conversation_id,
             on_first_token=_mark_streaming,
             attempts=runtime_config.get("vision_attempts"),
+            file_store=getattr(ctx, "file_store", None),
+            message_id=message_id,
+            store=ctx.store,
+            sticker_store=getattr(ctx, "sticker_store", None),
+            sender_identity_id=sender_identity_id,
+            embedding_provider=embedding_provider,
         )
     )
     done, _ = await asyncio.wait({recognition}, timeout=runtime_config.get("vision_defer_seconds"))
@@ -409,42 +440,56 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         conversation_id=ctx.conversation_id,
         conversation_kind=ctx.message.conversation.kind.value,
     )
-    context_blocks: list[str] = []
 
-    def append_system_block(block: str) -> None:
-        context_blocks.append(block)
+    # 等待图片处理完成（如有），确保上下文加载一次性拿到最终图片描述
+    msg_id = ctx.state.get("message_row_id")
+    if msg_id is not None:
+        try:
+            await get_enrichment_registry().wait_for([msg_id])
+        except Exception:
+            logger.warning("Image processing failed, continuing without descriptions")
 
-    # ── 记忆注入 ──
+    recent_rows = await ctx.store.get_context(
+        conversation_id=ctx.conversation_id,
+        include_co_account=runtime_config.get("include_co_account_in_context"),
+    )
+    messages, _cursor_id, history_ids = build_messages_from_rows(recent_rows, "")
+
+    static_system_blocks: list[str] = []
+    turn_blocks: list[str] = []
+
+    # ── 记忆注入（静态核心档案留 system，动态群友档案与联想记忆移至尾部）──
     memory_store = ctx.state.get("memory_store")
     if memory_store:
-        # 保持 embedding provider 同步
         memory_store.update_embedding_provider(ctx.provider_mgr.get_embedding_provider())
 
         scope_type = "conversation"
         scope_id = ctx.conversation_id
-
-        # 获取最近消息用于档案和联想
-        recent_rows = await ctx.store.get_context(
-            conversation_id=ctx.conversation_id,
-        )
-        context_user_ids = list({r["user_id"] for r in recent_rows if r.get("user_id")})
+        context_user_ids = [int(r["user_id"]) for r in recent_rows if r.get("user_id")]
         context_text = "\n".join(r.get("plain_text", "") for r in recent_rows if r.get("plain_text"))
 
-        # 档案块
         try:
-            profile_block = await build_profile_block(
+            core_profile = await build_core_profile_block(
                 memory_store,
                 scope_type=scope_type,
                 scope_id=scope_id,
+            )
+            if core_profile:
+                static_system_blocks.append(core_profile)
+        except Exception:
+            logger.warning("Failed to build core profile block", exc_info=True)
+
+        try:
+            user_profiles = await build_user_profile_block(
+                memory_store,
                 context_user_ids=context_user_ids,
                 context_text=context_text,
             )
-            if profile_block:
-                append_system_block(profile_block)
+            if user_profiles:
+                turn_blocks.append(user_profiles)
         except Exception:
-            logger.warning("Failed to build profile block", exc_info=True)
+            logger.warning("Failed to build user profile block", exc_info=True)
 
-        # 联想块（迁移期间跳过）
         embed_provider = ctx.provider_mgr.get_embedding_provider()
         if embed_provider:
             pool = get_pool()
@@ -454,11 +499,11 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
                 try:
                     assoc_memories = await auto_retrieve(memory_store, embed_provider, recent_rows)
                     if assoc_memories:
-                        append_system_block(format_association_block(assoc_memories))
+                        turn_blocks.append(format_association_block(assoc_memories))
                 except Exception:
                     logger.warning("Failed to retrieve associations", exc_info=True)
 
-    # ── 最近动态注入 ──
+    # ── 最近动态注入（其他会话消息每轮可变，置于尾部）──
     try:
         recent_global = await ctx.store.get_recent_global(
             exclude_conversation_id=ctx.conversation_id,
@@ -466,28 +511,42 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
             min_self_messages=runtime_config.get("recent_global_min_self"),
         )
         if recent_global:
-            block = _format_recent_global_block(recent_global, nickname)
-            append_system_block(block)
+            turn_blocks.append(_format_recent_global_block(recent_global, nickname))
     except Exception:
         logger.warning("Failed to build recent global block", exc_info=True)
 
-    # 等待图片处理完成（如有），确保 LLM 能拿到图片描述
-    msg_id = ctx.state.get("message_row_id")
-    if msg_id is not None:
-        try:
-            await get_enrichment_registry().wait_for([msg_id])
-        except Exception:
-            logger.warning("Image processing failed, continuing without descriptions")
+    # ── 头像变动被动提醒（仅在下次正常回复时置于尾部）──
+    try:
+        avatar_notice = await build_avatar_change_notice(
+            get_pool(),
+            conversation_id=ctx.conversation_id,
+            recent_rows=recent_rows,
+            self_user_id=ctx.self_user_id,
+        )
+        if avatar_notice:
+            turn_blocks.append(avatar_notice)
+    except Exception:
+        logger.warning("Failed to build avatar change notice", exc_info=True)
 
-    messages, _cursor_id = await build_chat_context_snapshot(
-        ctx.store,
-        conversation_id=ctx.conversation_id,
-        system_prompt="",
-    )
-    # build_chat_context_snapshot may append cross-conversation background to the system slot.
-    if messages and messages[0].get("role") == "system" and messages[0].get("content"):
-        context_blocks.append(str(messages[0]["content"]).strip().removeprefix("---").strip())
-    prompt_values["context_blocks"] = "\n---\n".join(context_blocks)
+    # ── 常用表情包栏（每轮按热度动态注入尾部，不破坏前缀缓存）──
+    sticker_store = getattr(ctx, "sticker_store", None)
+    if sticker_store is not None:
+        try:
+            top_stickers = await sticker_store.get_top_stickers(conversation_id=ctx.conversation_id)
+            sticker_block = format_top_stickers_block(top_stickers)
+            if sticker_block:
+                turn_blocks.append(sticker_block)
+        except Exception:
+            logger.warning("Failed to build top stickers block", exc_info=True)
+
+    # ── 主动唤醒事件块（仅由 WakeupService 传入，置于尾部不破坏前缀缓存）──
+    extra_turn_blocks = ctx.state.get("extra_turn_blocks") or []
+    for block in extra_turn_blocks:
+        if block:
+            turn_blocks.append(str(block))
+
+    prompt_values["context_blocks"] = "\n---\n".join(static_system_blocks)
+    messages.append({"role": "user", "content": format_turn_runtime_block(prompt_values, turn_blocks)})
     prompt_versions: dict[str, int | None] = {}
 
     def render_node_prompt(node: NodeSpec) -> str | None:
@@ -581,6 +640,12 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         "user_id": ctx.user_id,
         "provider_mgr": ctx.provider_mgr,
         "pool": get_pool(),
+        "file_store": getattr(ctx, "file_store", None),
+        "avatar_service": getattr(ctx, "avatar_service", None),
+        "sticker_store": getattr(ctx, "sticker_store", None),
+        "executor_service": getattr(ctx, "executor_service", None),
+        "wakeup_depth": int(ctx.state.get("wakeup_depth") or 0),
+        "sandbox_user_id": ctx.state.get("wakeup_trigger_user_id", ctx.user_id),
     }
     if memory_store:
         tool_context["memory_store"] = memory_store
@@ -605,12 +670,16 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         allowed = set(whitelist)
         tool_schemas = [s for s in tool_schemas if s["function"]["name"] in allowed]
 
-    # 条件工具过滤（API key / provider 未配置时隐藏）
+    # 条件工具过滤（仅按全局能力/服务可用性过滤，禁止按发言人或临时轮次状态增删，避免击穿前缀缓存）
     _disabled: set[str] = set()
-    if not runtime_config.get("tavily_api_key"):
-        _disabled.update({"web_search", "web_fetch"})
+    _disabled.update(tool for tool in search_providers.TOOL_CAPABILITY if search_providers.resolve(tool) is None)
     if not vision_provider:
         _disabled.add("view_image")
+
+    executor_service = getattr(ctx, "executor_service", None)
+    if executor_service is None or not executor_service.is_available():
+        _disabled.update(SANDBOX_TOOL_NAMES)
+
     if _disabled:
         tool_schemas = [s for s in tool_schemas if s["function"]["name"] not in _disabled]
 
@@ -642,6 +711,9 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         raise RuntimeError(f"No provider configured for workflow model slot: {slot}")
 
     workflow = load_active_workflow()
+    entry_override = ctx.state.get("entry_node_override")
+    if entry_override and any(n.node_id == entry_override for n in workflow.nodes):
+        workflow = replace(workflow, entry_node=str(entry_override))
     transcript = transcript_from_messages(messages)
     llm_context = LLMWorkflowContext(
         messages=messages,
@@ -649,6 +721,7 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
         provider_resolver=resolve_provider,
         tool_executor=tool_executor,
         conversation_id=ctx.conversation_id,
+        history_message_ids=history_ids,
         context_refresher=_refresh_context,
         max_rounds_per_node=runtime_config.get("llm_max_tool_rounds"),
         system_prompt_renderer=render_node_prompt,
@@ -763,10 +836,10 @@ class EnrichMessageStage(Stage):
                 vision_provider=ctx.provider_mgr.get_vision_provider(),
                 on_first_token=_mark_streaming,
             )
-            if enriched != ctx.text:
+            if enriched.text != ctx.text or enriched.rich_previews:
                 if message_id is not None:
-                    await ctx.store.update_plain_text(message_id, enriched)
-                ctx.text = enriched
+                    await ctx.store.update_plain_text(message_id, enriched.text, enriched.rich_previews)
+                ctx.text = enriched.text
         except Exception:
             logger.warning("Message enrichment failed", exc_info=True)
         await next_stage()

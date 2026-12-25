@@ -73,12 +73,12 @@ RUNTIME_VARIABLES: dict[str, str] = {
     "master_users": "Master 用户列表",
     "identity_context": "完整内部身份块",
     "message_format": "上下文消息格式说明",
-    "runtime_context": "时间、身份与消息格式的完整运行时块",
+    "runtime_context": "静态会话身份、时区与消息格式说明（时间与当前用户自动在历史末尾注入）",
 }
 
 NODE_VARIABLES: dict[str, str] = {
     **RUNTIME_VARIABLES,
-    "context_blocks": "档案、联想记忆与最近动态；未引用时自动追加在末尾",
+    "context_blocks": "会话静态核心档案（自我与当前会话）；未引用时自动追加在末尾",
 }
 
 _DEFAULT_SYSTEM = """\
@@ -103,12 +103,26 @@ _DEFAULT_COLLECTOR = """\
 - get_user：查询内部用户、已认证或已观察的平台身份和角色。
 - get_conversation：查询内部会话的类型、名称、父会话和适配器能力。
 - list_conversation_members：读取会话成员目录；仅在当前平台支持时可用。
+- get_conversation_member：查询某个成员的群名片、头衔、角色、入群和禁言状态。
+- get_conversation_info：从平台实时查询会话名称和成员数量。
 - search_memory：搜索长期记忆，返回相关记忆及其内部 ID。
 - web_search：搜索互联网并返回相关结果。
 - web_fetch：读取指定网页的正文。
-- view_image：读取网络图片并返回图片描述。
-- check_image_queue：查询异步图像生成任务状态。
+- view_image：查看本地 file_id 或网络图片并返回图片描述。
+- view_avatar：查看用户或群聊头像（返回 file_id、画面描述及近期更换记录）。
+- search_stickers：按情绪、台词或画面关键词搜索可用表情包。
+- list_image_assets：列出长期保存的参考图片素材（人设图、画风、蒙版等）及其 file_id。
+- check_image_queue：查询异步图像生成队列及历史绘图记录（含 prompt 与 file_id）。
 - complete_collection：现有消息和工具结果已足够交给后续执行节点时调用。"""
+
+_DEFAULT_EXECUTOR = """\
+你是 {{nickname}} 的后台任务执行节点（Executor），运行在隔离的 Linux 沙箱 `/workspace` 中。
+输入文件位于 `/workspace/inputs/`，只读文件库挂载在 `/sophos/files`。
+
+职责：
+1. 优先用 `write_file` / `edit_file` / `read_file` / `list_dir` 读写脚本与文件，用 `shell_exec` 运行验证。
+2. 产出需要展示或发送给用户的图片/文档/数据包时，必须调用 `export_file` 导出到文件库拿到 `file_id`。
+3. 完成后调用 `finish_task`，给出简明准确的结论摘要、关键文件路径与导出的 `file_id`（不要堆砌冗长原始终端日志）。"""
 
 _DEFAULT_TRIGGER_PERSONA = """\
 你是 {{nickname}}。
@@ -120,21 +134,18 @@ _DEFAULT_TRIGGER_PERSONA = """\
 {{profile_context}}"""
 
 _DEFAULT_TRIGGER_EVAL_FORMAT = """\
-当待判断的新消息明确满足以下任一条件时算 relevant：
-1. 直接提到你的名字或称呼
-2. 明确在回应你之前说的话（话题连贯且有指向性）
-3. 你在人设中被要求关注的话题
-不确定时一律选 irrelevant。
-如果 relevant，再判断这条消息是否完整（句子明显不完整或用户只说了半句 → more；问句、短句、完整表达 → done）。
-只回复以下三个词之一：irrelevant / relevant_done / relevant_more"""
+请仅针对 [待评估新消息] 判断当前对话局面。只输出一行合法 JSON，不要 markdown 代码块或多余文字：
+{"reason":"15字内简述局面","decision":"ignore | chime | direct"}
 
-_DEFAULT_TRIGGER_WAITING_FORMAT = """\
-之前的消息被判定为与你有关，但对方还没说完，现在又有新消息到达，请重新判断：
-- 如果待判断的新消息其实与你无关 → irrelevant
-- 如果与你有关且已经是完整的表达 → relevant_done
-- 如果与你有关但明显还没说完 → relevant_more
-不确定时选 irrelevant。
-只回复以下三个词之一：irrelevant / relevant_done / relevant_more"""
+decision 取值标准：
+- direct（在和我说话）：
+  1. 明确呼叫我（包括我的名字，或人设档案中提到的昵称、简称、代称；只要判定是在叫我或向我发问，不论消息有多短都选 direct）
+  2. 直接向我提问、求助或下达指令
+  3. 明确在回应我刚才说的话（回复我的消息、接我的话茬或回答我，且话题尚未结束）
+- chime（没和我说话，但适合插嘴）：
+  对方没有面向我搭话（例如群友互相聊天，或某人自顾自晒图、播报近况——即使延续了刚才聊过的同一话题，只要未向我搭话就不算 direct），但内容命中我感兴趣的领域，且有具体槽点、情绪或问题适合顺嘴接一句
+- ignore（不参与）：
+  普通无关闲聊、我在人设中明确排斥或不感兴趣的话题、纯表情包/感叹词/流水账，或对方只是简短附和（如“哈哈”“好的”）使话题已自然收尾"""
 
 TRIGGER_VARIABLES: dict[str, str] = {
     "nickname": RUNTIME_VARIABLES["nickname"],
@@ -157,6 +168,23 @@ _DEFAULT_VISION_REFINE = (
     "之前对这张图片的描述是：{{prev_description}}\n"
     "请重新审视图片，如果描述准确则保持不变，如果有遗漏或错误请修正。"
     "同样只需描述，不要做进一步补充。"
+)
+
+_DEFAULT_VISION_AVATAR = (
+    "这是一个聊天用户或群聊的头像。"
+    "请用简练的中文描述画面主体、风格、显著特征与整体氛围；如果有文字，请转录文字内容。"
+    "只输出描述本身，不要做多余解释或延伸。"
+)
+
+_DEFAULT_VISION_STICKER_ANNOTATE = (
+    "这是一张聊天表情包（如果是多帧网格图，说明原图是动图/GIF）。"
+    "请只输出一个 JSON 对象，不要输出任何额外解释或 markdown，字段如下：\n"
+    '{"usage": "简短适用情绪或使用语境，4~20字，如 无语翻白眼 / 开心贴贴 / 催更", '
+    '"image_text": "图中出现的完整文字，无文字则为空字符串", '
+    '"description": "简短描述画面内容与神态，20~80字", '
+    '"aliases": ["2~5个同义情绪词或检索关键词"], '
+    '"safe": true}'
+    "\n仅当图片包含色情露骨、血腥暴力、仇恨极端或明显违规内容时才将 safe 设为 false。"
 )
 
 GROUP_LABELS: dict[str, str] = {
@@ -184,6 +212,14 @@ BUILTIN_PROMPTS: tuple[PromptSpec, ...] = (
         variables=RUNTIME_VARIABLES,
     ),
     PromptSpec(
+        key="persona.executor",
+        title="沙箱执行提示词",
+        group="persona",
+        description="异步沙箱执行节点（executor 模型槽）的 system prompt。",
+        default=_DEFAULT_EXECUTOR,
+        variables={"nickname": RUNTIME_VARIABLES["nickname"]},
+    ),
+    PromptSpec(
         key="trigger.persona",
         title="触发评估人设",
         group="trigger",
@@ -195,16 +231,8 @@ BUILTIN_PROMPTS: tuple[PromptSpec, ...] = (
         key="trigger.eval_format",
         title="触发评估格式",
         group="trigger",
-        description="常规评估的输出格式约束，解析逻辑依赖其中的三个结果词。",
+        description="三分类评估输出格式与判定标准，解析逻辑依赖 JSON 字段 decision（ignore / chime / direct）。",
         default=_DEFAULT_TRIGGER_EVAL_FORMAT,
-        locked=True,
-    ),
-    PromptSpec(
-        key="trigger.waiting_format",
-        title="等待续写评估格式",
-        group="trigger",
-        description="对方未说完时重新评估的输出格式约束。",
-        default=_DEFAULT_TRIGGER_WAITING_FORMAT,
         locked=True,
     ),
     PromptSpec(
@@ -221,6 +249,20 @@ BUILTIN_PROMPTS: tuple[PromptSpec, ...] = (
         description="复核已有描述时的 system prompt。",
         default=_DEFAULT_VISION_REFINE,
         variables={"prev_description": "上一次的图片描述"},
+    ),
+    PromptSpec(
+        key="vision.avatar",
+        title="头像描述",
+        group="vision",
+        description="按需解读用户或群聊头像时的 system prompt。",
+        default=_DEFAULT_VISION_AVATAR,
+    ),
+    PromptSpec(
+        key="vision.sticker_annotate",
+        title="表情包标注",
+        group="vision",
+        description="表情包晋升入库时结构化生成用途、文字、别名与安全判定的 system prompt。",
+        default=_DEFAULT_VISION_STICKER_ANNOTATE,
     ),
 )
 

@@ -7,7 +7,6 @@
 通过 settings.llm_flatten_context 开关切换。
 
 跨 context 背景注入（settings.cross_context_mode）：
-- "system"：最近一条 cross_context 背景追加到 system prompt
 - "inline"：每条带 background 的 Sophos 消息附带背景信息
 - "off"：不注入
 """
@@ -33,24 +32,6 @@ def _strip_reply_prefix(text: str) -> str:
     """剥离 EnrichMessageStage 注入的 [回复 ...] 前缀。"""
     return _RE_REPLY_PREFIX.sub("", text)
 
-
-def _extract_reply_to(row: dict[str, Any]) -> int | None:
-    """Return the internal reply target, with legacy segment fallback."""
-    if row.get("reply_to_message_id") is not None:
-        return int(row["reply_to_message_id"])
-    raw = row.get("raw_message")
-    if not raw:
-        return None
-    if isinstance(raw, str):
-        raw = json.loads(raw)
-    for seg in raw:
-        if isinstance(seg, dict) and seg.get("type") == "reply":
-            mid = seg.get("data", {}).get("id")
-            if mid is not None:
-                return int(mid)
-    return None
-
-
 async def build_chat_context(
     store: MessageStore,
     *,
@@ -75,6 +56,22 @@ async def build_chat_context(
     return messages
 
 
+def build_messages_from_rows(
+    rows: list[dict[str, Any]],
+    system_prompt: str,
+) -> tuple[list[Message], int, tuple[int | None, ...]]:
+    """将已加载的消息行构建为 LLM messages、可见游标及对应的消息 ID 序列。"""
+    visible_cursor = max((int(row["id"]) for row in rows), default=0)
+    inline_bg = runtime_config.get("cross_context_mode") != "off"
+    if runtime_config.get("llm_flatten_context"):
+        messages = _build_flat(rows, system_prompt, inline_bg=inline_bg)
+        history_ids: tuple[int | None, ...] = (None, visible_cursor if rows else None)
+    else:
+        messages = _build_multi_turn(rows, system_prompt, inline_bg=inline_bg)
+        history_ids = (None, *(int(row["id"]) for row in rows))
+    return messages, visible_cursor, history_ids
+
+
 async def build_chat_context_snapshot(
     store: MessageStore,
     *,
@@ -86,21 +83,7 @@ async def build_chat_context_snapshot(
         conversation_id=conversation_id,
         include_co_account=runtime_config.get("include_co_account_in_context"),
     )
-    visible_cursor = max((int(row["id"]) for row in rows), default=0)
-
-    # system 模式：查询最近一条 cross_context 背景，追加到 system prompt
-    mode = runtime_config.get("cross_context_mode")
-    if mode == "system":
-        bg_row = await store.get_cross_context_background(
-            conversation_id=conversation_id,
-        )
-        if bg_row is not None:
-            system_prompt = system_prompt + _format_bg_for_system(bg_row)
-
-    if runtime_config.get("llm_flatten_context"):
-        messages = _build_flat(rows, system_prompt, inline_bg=(mode == "inline"))
-    else:
-        messages = _build_multi_turn(rows, system_prompt, inline_bg=(mode == "inline"))
+    messages, visible_cursor, _ = build_messages_from_rows(rows, system_prompt)
     return messages, visible_cursor
 
 
@@ -112,32 +95,11 @@ def _build_multi_turn(
 ) -> list[Message]:
     """多轮模式：每条消息独立，bot 消息用 assistant role。"""
     messages: list[Message] = [{"role": "system", "content": system_prompt}]
-
     for row in rows:
-        img_text = format_image_descriptions(row)
-        if row.get("source") == "sophos":
-            content = _strip_reply_prefix(row.get("plain_text", ""))
-            if inline_bg:
-                content = _maybe_append_inline_bg(content, row)
-            if img_text:
-                content = f"{content} {img_text}" if content else img_text
-            reply_to = _extract_reply_to(row)
-            if reply_to is not None:
-                content = f"send_message(reply_to_message_id={reply_to}) {content}"
-            messages.append({"role": "assistant", "content": content})
-        else:
-            content = apply_schema(
-                runtime_config.get("llm_user_schema"),
-                time=format_timestamp(row),
-                mid=str(row.get("message_id", "")),
-                name=get_display_name(row),
-                uid=str(row.get("user_id", "")),
-                message=row.get("plain_text", ""),
-            )
-            if img_text:
-                content = f"{content} {img_text}" if content else img_text
-            messages.append({"role": "user", "content": content})
-
+        messages.append({
+            "role": "assistant" if row.get("source") == "sophos" else "user",
+            "content": format_history_message(row, inline_bg=inline_bg),
+        })
     return messages
 
 
@@ -148,40 +110,7 @@ def _build_flat(
     inline_bg: bool = False,
 ) -> list[Message]:
     """拍平模式：所有消息合并为单条 user message。"""
-    lines: list[str] = []
-    bot_name = str(runtime_config.get("bot_nickname") or "Sophos")
-
-    for row in rows:
-        img_text = format_image_descriptions(row)
-        if row.get("source") == "sophos":
-            bot_text = _strip_reply_prefix(row.get("plain_text", ""))
-            reply_to = _extract_reply_to(row)
-            if reply_to is not None:
-                bot_text = f"send_message(reply_to_message_id={reply_to}) {bot_text}"
-            line = apply_schema(
-                runtime_config.get("llm_bot_schema"),
-                time=format_timestamp(row),
-                mid=str(row.get("message_id", "")),
-                name=bot_name,
-                uid="",
-                message=bot_text,
-            )
-            if inline_bg:
-                line = _maybe_append_inline_bg(line, row)
-        else:
-            line = apply_schema(
-                runtime_config.get("llm_user_schema"),
-                time=format_timestamp(row),
-                mid=str(row.get("message_id", "")),
-                name=get_display_name(row),
-                uid=str(row.get("user_id", "")),
-                message=row.get("plain_text", ""),
-            )
-        if img_text:
-            line = f"{line} {img_text}" if line else img_text
-        lines.append(line)
-
-    chat_log = "\n".join(lines)
+    chat_log = "\n".join(format_history_message(row, inline_bg=inline_bg) for row in rows)
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": f"以下是最近的聊天记录：\n\n{chat_log}"},
@@ -189,6 +118,94 @@ def _build_flat(
 
 
 # ── 格式化工具（公开 API，供 QueryMessagesTool 等复用）────
+
+
+def format_history_message(row: dict[str, Any], *, inline_bg: bool = False) -> str:
+    bot = row.get("source") == "sophos"
+    schema = runtime_config.get("llm_bot_schema" if bot else "llm_user_schema")
+    if (reply_to := row.get("reply_to_message_id")) is not None:
+        if "{{mid}}" in schema:
+            schema = schema.replace("{{mid}}", "{{mid}}" + f" · 回复 #{reply_to}")
+        else:
+            schema = schema.replace("{{message}}", f"[回复 #{reply_to}] " + "{{message}}")
+    line = apply_schema(
+        schema,
+        time=format_timestamp(row), mid=str(row.get("message_id", row.get("id", ""))),
+        name=str(runtime_config.get("bot_nickname") or "Sophos") if bot else get_display_name(row),
+        uid=str(row.get("user_id") or ""), message=_history_body(row),
+    )
+    return _maybe_append_inline_bg(line, row) if bot and inline_bg else line
+
+
+def _label(kind: str, *details: Any) -> str:
+    value = " ".join(str(item) for item in details if item is not None and item != "")
+    return f"[{kind}: {value}]" if value else f"[{kind}]"
+
+
+def _history_body(row: dict[str, Any]) -> str:
+    segments = row.get("raw_message") or []
+    extra = row.get("extra") or {}
+    if isinstance(segments, str):
+        segments = json.loads(segments)
+    if isinstance(extra, str):
+        extra = json.loads(extra)
+    plain = row.get("plain_text") or ""
+    previews = iter(extra.get("rich_previews") or ())
+    infos = extra.get("images") or []
+    all_images_described = bool(infos) and len(infos) == sum(seg.get("type") == "image" for seg in segments)
+    images = iter(infos)
+    parts = []
+    for seg in segments:
+        kind, data = seg.get("type"), seg.get("data") or {}
+        if kind == "reply":
+            if row.get("reply_to_message_id") is None:
+                parts.append("[回复]")
+        elif kind == "text":
+            parts.append(data.get("text", ""))
+        elif kind == "mention":
+            parts.append(f"@{data.get('display_name') or data.get('user_id') or '用户'}")
+        elif kind == "mention_all":
+            parts.append("@全体成员")
+        elif kind == "image":
+            # The vision pipeline processes image segments with a URL, in order.
+            info = next(images, None) if all_images_described or data.get("url") or data.get("file_id") else None
+            if info:
+                parts.append(_image_label(info))
+            elif extra.get("images_recognizing") or row.get("enrichment_status") in {"pending", "streaming"}:
+                parts.append("[图片识别中]")
+            elif row.get("enrichment_status") == "failed":
+                parts.append("[图片解析失败]")
+            elif data.get("file_id") is not None:
+                parts.append(_label(f"图片#f{data['file_id']}", data.get("description") or data.get("summary")))
+            else:
+                parts.append(_label("图片", data.get("description") or data.get("summary")))
+        elif kind in {"rich_card", "message_bundle"}:
+            preview = next(previews, None)
+            if not preview and kind == "rich_card" and any(data.get(key) for key in ("title", "summary", "url")):
+                preview = _label("卡片", data.get("title"), data.get("summary"), data.get("url"))
+            elif not preview and kind == "message_bundle":
+                preview = data.get("summary")
+            if not preview and plain and plain != "".join(
+                s["data"]["text"] for s in segments if s.get("type") == "text"
+            ).strip():  # Earlier rows store expanded cards/bundles as a single text.
+                return _strip_reply_prefix(" ".join(filter(None, (plain, format_image_descriptions(row)))))
+            parts.append(preview or ("[卡片]" if kind == "rich_card" else "[合并转发]"))
+        elif kind == "link":
+            parts.append(_label("链接", data.get("title"), data.get("url")))
+        elif kind == "file":
+            size = data.get("size")
+            file_tag = f"文件#f{data['file_id']}" if data.get("file_id") is not None else "文件"
+            parts.append(_label(file_tag, data.get("name"), f"{size} B" if size is not None else None))
+        elif kind == "emoji":
+            parts.append(_label("表情", data.get("name")))
+        elif kind == "audio":
+            parts.append(_label("语音", data.get("transcript")))
+        elif kind == "video":
+            parts.append(_label("视频", data.get("summary")))
+        else:
+            parts.append(_label(data.get("segment_type") or kind or "消息"))
+    body = "".join(parts) if segments else " ".join(filter(None, (plain, format_image_descriptions(row))))
+    return _strip_reply_prefix(body)
 
 
 def apply_schema(
@@ -279,44 +296,24 @@ def format_image_descriptions(row: dict[str, Any], *, brief: int | None = None) 
     images = extra.get("images")
     if not images:
         return ""
-    parts = []
-    for img in images:
-        if img.get("status") == "failed":
-            parts.append("[图片解析失败]")
-            continue
-        h = img.get("hash", "")
-        desc = img.get("description", "")
-        if brief is not None:
-            desc = " ".join(desc.split())
-            if len(desc) > brief:
-                desc = desc[:brief] + "…"
-            parts.append(f"[图片: {desc}]" if desc else "[图片]")
-            continue
-        if desc:
-            parts.append(f"[图片({h}): {desc}]")
-        else:
-            parts.append(f"[图片({h})]")
-    return " ".join(parts)
+    return " ".join(_image_label(img, brief=brief) for img in images)
 
 
-def _format_bg_for_system(bg_row: dict[str, Any]) -> str:
-    """将 cross_context 背景格式化为 system prompt 追加段落。"""
-    extra = bg_row.get("extra") or {}
-    if isinstance(extra, str):
-        extra = json.loads(extra)
-    cc = extra.get("cross_context", {})
-    summary = cc.get("summary", "")
-    source_type = cc.get("source_type", "unknown")
-    source_id = cc.get("source_id", "")
-    ts = format_timestamp(bg_row)
-
-    type_label = "群聊" if source_type == "group" else "私聊"
-    return (
-        f"\n---\n"
-        f"[跨对话背景] 最近一次跨 context 对话来自{type_label} {source_id}"
-        f"（{ts}）：{summary}\n"
-        f"如需查看原始对话，可使用 query_messages 工具。"
-    )
+def _image_label(img: dict[str, Any], *, brief: int | None = None) -> str:
+    if img.get("status") == "failed":
+        return "[图片解析失败]"
+    desc = img.get("description", "")
+    if brief is not None:
+        desc = " ".join(desc.split())
+        return _label("图片", desc[:brief] + "…" if len(desc) > brief else desc)
+    file_id = img.get("file_id")
+    sticker_id = img.get("sticker_id")
+    if sticker_id is not None:
+        prefix = f"表情包#s{sticker_id}/f{file_id}" if file_id is not None else f"表情包#s{sticker_id}"
+        return _label(prefix, desc)
+    if file_id is not None:
+        return _label(f"图片#f{file_id}", desc)
+    return _label(f"图片({img['hash']})" if img.get("hash") else "图片", desc)
 
 
 def _maybe_append_inline_bg(content: str, row: dict[str, Any]) -> str:
@@ -324,12 +321,8 @@ def _maybe_append_inline_bg(content: str, row: dict[str, Any]) -> str:
     extra = row.get("extra")
     if isinstance(extra, str):
         extra = json.loads(extra)
-    if extra and extra.get("images_recognizing"):
-        return "[图片识别中]"
     if not extra:
         return content
-    if isinstance(extra, str):
-        extra = json.loads(extra)
     cc = extra.get("cross_context")
     if not cc:
         return content
@@ -359,32 +352,4 @@ def format_new_messages(
     if not rows:
         return None
 
-    bot_name = str(runtime_config.get("bot_nickname") or "Sophos")
-    lines: list[str] = []
-
-    for row in rows:
-        ts = format_timestamp(row)
-        img_text = format_image_descriptions(row)
-        if row.get("source") == "sophos":
-            line = apply_schema(
-                runtime_config.get("llm_bot_schema"),
-                time=ts,
-                mid=str(row.get("message_id", "")),
-                name=bot_name,
-                uid=str(row.get("user_id", "")),
-                message=row.get("plain_text", ""),
-            )
-        else:
-            line = apply_schema(
-                runtime_config.get("llm_user_schema"),
-                time=ts,
-                mid=str(row.get("message_id", "")),
-                name=get_display_name(row),
-                uid=str(row.get("user_id", "")),
-                message=row.get("plain_text", ""),
-            )
-        if img_text:
-            line = f"{line} {img_text}" if line else img_text
-        lines.append(line)
-
-    return "[新消息 - 以下是你处理期间新到达的消息]\n" + "\n".join(lines)
+    return "[新消息 - 以下是你处理期间新到达的消息]\n" + "\n".join(format_history_message(row) for row in rows)

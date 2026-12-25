@@ -8,11 +8,16 @@ from sophos.adapter_router import AdapterRouter
 from sophos.api.frontend import setup_frontend_routes
 from sophos.api.middleware import auth_middleware, error_middleware
 from sophos.api.routes import setup_routes
+from sophos.avatars import AvatarService
 from sophos.connections import OneBotConnectionManager
+from sophos.file_store import FileStore
 from sophos.llm.provider_manager import ProviderManager
 from sophos.memory.store import MemoryStore
 from sophos.plugins import PluginManager
+from sophos.sandbox import ExecutorService
+from sophos.stickers import StickerStore
 from sophos.toolkit.registry import ToolRegistry
+from sophos.wakeup import WakeupService
 
 
 async def create_app(
@@ -24,6 +29,11 @@ async def create_app(
     adapter_router: AdapterRouter | None = None,
     plugin_manager: PluginManager | None = None,
     connection_manager: OneBotConnectionManager | None = None,
+    file_store: FileStore | None = None,
+    avatar_service: AvatarService | None = None,
+    sticker_store: StickerStore | None = None,
+    executor_service: ExecutorService | None = None,
+    wakeup_service: WakeupService | None = None,
 ) -> web.Application:
     """创建并配置 aiohttp 应用。"""
     app = web.Application(
@@ -40,6 +50,11 @@ async def create_app(
     app["adapter_router"] = adapter_router
     app["plugin_manager"] = plugin_manager
     app["connection_manager"] = connection_manager
+    app["file_store"] = file_store
+    app["avatar_service"] = avatar_service
+    app["sticker_store"] = sticker_store
+    app["executor_service"] = executor_service
+    app["wakeup_service"] = wakeup_service
 
     # CORS — 开发阶段 Vite(5173) → API(8080) 跨域
     cors = aiohttp_cors.setup(
