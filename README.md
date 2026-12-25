@@ -39,6 +39,7 @@ WebUI「设置」页会列出全部运行时可调配置（按分组显示：身
 - **命令前缀**：WebUI「设置」页可改，支持 1–3 个字符（如 `!`、`/`），保存后立即生效；`.` 始终兼容，中文句号「。」也会被识别。
 - **触发正则**：WebUI「设置」页每行一条，群聊消息匹配任意一条正则即触发回复（不受 @ 与概率限制），支持 Python 正则、最多 50 条；也可在聊天里用 `.trigger regex add/remove/list/clear` 管理。
 - **模型服务商**：添加服务商后会自动拉取可用模型；在模型列表点「设为…」即可绑定到对话回复、信息收集、图片识别、触发判断或向量嵌入；卡片上的刷新按钮可重新获取模型列表。
+- **联网搜索服务商**：WebUI「服务商」页的联网搜索标签支持 Tavily、Exa、Firecrawl、Jina、Brave、Serper、博查，以及 DeepSeek、Kimi、Perplexity。DeepSeek、Kimi 使用独立的 Search & Fetch API（支持搜索和网页提取），Perplexity 使用独立的 Search API（仅搜索），都不经过对话模型；OpenAI、Anthropic、Gemini 等的模型侧内置搜索工具不在当前服务商列表中。
 - **失败告警**：模型/工作流连续失败时不再向会话发送「模型服务暂时无响应」，而是静默记录；同一会话在 10 分钟内累计 3 次失败后，私信通知所有 Master。阈值、窗口与冷却可用 `.config failure_alert_threshold 5`、`.config failure_alert_window_seconds 600`、`.config failure_alert_cooldown_seconds 1800` 调整。
 - **多条气泡**：模型调用 `send_message` 时可在 `text` 里用换页符 `\f` 分隔，Sophos 会拆成多条消息依次发送（回复与 @ 只挂在第一条）；模型如果输出的是字面量 `\f`（反斜杠 + f）也会被识别。
 - **响应过滤**：WebUI「设置」页的「响应过滤正则」可填一组正则（每行一条，最多 50 条）。机器人回复的气泡只要命中任意一条就会在发送前被丢弃；如果全部气泡都被过滤，则整条回复不发送、不写入数据库。日志会记录命中的正则与被丢弃的内容，便于排查。

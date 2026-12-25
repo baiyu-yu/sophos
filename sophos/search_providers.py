@@ -29,6 +29,9 @@ KINDS: dict[str, Kind] = {
     "brave": Kind("Brave", frozenset({"search"}), None),
     "serper": Kind("Serper", frozenset({"search"}), "credits"),
     "bocha": Kind("博查", frozenset({"search"}), None),
+    "deepseek": Kind("DeepSeek", frozenset({"search", "fetch"}), None),
+    "kimi": Kind("Kimi", frozenset({"search", "fetch"}), None),
+    "perplexity": Kind("Perplexity", frozenset({"search"}), None),
 }
 
 TOOL_CAPABILITY: dict[str, str] = {"web_search": "search", "web_fetch": "fetch"}
@@ -42,6 +45,9 @@ ENDPOINTS: dict[str, str] = {
     "brave": "https://api.search.brave.com/res/v1",
     "serper": "https://google.serper.dev",
     "bocha": "https://api.bochaai.com/v1",
+    "deepseek": "https://api.deepseek.com",
+    "kimi": "https://api.moonshot.cn",
+    "perplexity": "https://api.perplexity.ai",
 }
 
 _TIMEOUT = aiohttp.ClientTimeout(total=30)
@@ -463,6 +469,42 @@ async def search(tool: str, provider: Provider, query: str, *, max_results: int,
             {"title": r.get("name", ""), "url": r.get("url", ""), "content": r.get("summary") or r.get("snippet", "")}
             for r in pages
         ]
+    elif kind == "deepseek":
+        data = await _send(
+            tool, provider, "POST", f"{ENDPOINTS['deepseek']}/v1/tools/search", _bearer,
+            body={"query": query, "count": max_results, "need_content": False},
+        )
+        results = [
+            {
+                "title": r.get("title") or "", "url": r.get("url") or "",
+                "content": _snippet(r.get("summary") or r.get("snippet") or r.get("content")),
+            }
+            for r in (data.get("results") or [])
+        ]
+    elif kind == "kimi":
+        data = await _send(
+            tool, provider, "POST", f"{ENDPOINTS['kimi']}/v1/tools/search", _bearer,
+            body={"text_query": query, "limit": max_results, "timeout_seconds": 20, "include_content": False},
+        )
+        results = [
+            {
+                "title": r.get("title") or "", "url": r.get("url") or "",
+                "content": _snippet(r.get("snippet") or r.get("text")),
+            }
+            for r in (data.get("search_results") or [])
+        ]
+    elif kind == "perplexity":
+        data = await _send(
+            tool, provider, "POST", f"{ENDPOINTS['perplexity']}/search", _bearer,
+            body={"query": query, "max_results": max_results},
+        )
+        results = [
+            {
+                "title": r.get("title") or "", "url": r.get("url") or "",
+                "content": _snippet(r.get("snippet")),
+            }
+            for r in (data.get("results") or [])
+        ]
     else:
         return {"error": f"不支持的服务商类型: {kind}"}
     if data.get("error") and not results:
@@ -528,6 +570,27 @@ async def fetch(tool: str, provider: Provider, urls: list[str]) -> dict[str, Any
                 )
                 content = (data.get("data") or {}).get("content") if isinstance(data.get("data"), dict) else None
             if content is None:
+                error = data.get("error")
+                failed.append({"url": url, "error": error if isinstance(error, str) else "提取失败"})
+            else:
+                results.append({"url": url, "content": content})
+        if not results and failed:
+            return {"error": failed[0]["error"], "failed": failed}
+    elif kind in {"deepseek", "kimi"}:
+        for url in urls:
+            if kind == "deepseek":
+                data = await _send(
+                    tool, provider, "POST", f"{ENDPOINTS['deepseek']}/v1/tools/fetch", _bearer,
+                    body={"url": url},
+                )
+                content = data.get("content")
+            else:
+                data = await _send(
+                    tool, provider, "POST", f"{ENDPOINTS['kimi']}/v1/tools/fetch", _bearer,
+                    body={"url": url},
+                )
+                content = data.get("markdown")
+            if not isinstance(content, str) or not content.strip():
                 error = data.get("error")
                 failed.append({"url": url, "error": error if isinstance(error, str) else "提取失败"})
             else:

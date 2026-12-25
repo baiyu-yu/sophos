@@ -9,6 +9,9 @@ import firecrawlIcon from '@lobehub/icons-static-svg/icons/firecrawl.svg'
 import jinaIcon from '@lobehub/icons-static-svg/icons/jina.svg'
 import braveIcon from '@lobehub/icons-static-svg/icons/brave.svg'
 import bochaIcon from '@lobehub/icons-static-svg/icons/bocha.svg'
+import deepseekIcon from '@lobehub/icons-static-svg/icons/deepseek.svg'
+import kimiIcon from '@lobehub/icons-static-svg/icons/kimi.svg'
+import perplexityIcon from '@lobehub/icons-static-svg/icons/perplexity.svg'
 
 interface KeyItem {
   id: number
@@ -45,6 +48,7 @@ const addForm = reactive({ kind: 'tavily', alias: '', keys: '' })
 
 const icons: Record<string, string> = {
   tavily: tavilyIcon, exa: exaIcon, firecrawl: firecrawlIcon, jina: jinaIcon, brave: braveIcon, bocha: bochaIcon,
+  deepseek: deepseekIcon, kimi: kimiIcon, perplexity: perplexityIcon,
 }
 const capabilityLabels: Record<string, string> = { search: '搜索', fetch: '网页提取' }
 const toolLabels: Record<string, string> = { web_search: '搜索', web_fetch: '网页提取' }
