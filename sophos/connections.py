@@ -479,9 +479,15 @@ class OneBotConnectionManager:
             info = await api.call("get_login_info")
             self_id = str(info.get("user_id") or "")
             nickname = str(info.get("nickname") or "")
-        with contextlib.suppress(TimeoutError, OneBotAPIError, aiohttp.ClientError):
-            version = await api.call("get_version_info")
-            implementation = str(version.get("app_name") or implementation)
+        try:
+            # Some OneBot implementations do not answer get_version_info; do not let
+            # an optional identification probe block or abort adapter setup.
+            version = await api.call("get_version_info", timeout=5)
+        except (TimeoutError, OneBotAPIError, aiohttp.ClientError) as exc:
+            logger.debug("OneBot get_version_info failed, using %s: %s", implementation, exc)
+        else:
+            if isinstance(version, dict):
+                implementation = str(version.get("app_name") or implementation)
         if not self_id:
             self_id = str(runtime_config.get("bot_id") or f"connection-{record.id}")
             nickname = str(runtime_config.get("bot_nickname") or "")
